@@ -58,7 +58,7 @@ TYPE_MAP = {
     # ── Automation ───────────────────────────────────────────────────────────
     "flows":                              "Flow",
     "flowCategories":                     "FlowCategory",
-    "flowDefinitions":                    "FlowDefinition",
+    "flowDefinitions":                    "Flow",
     "workflows":                          "Workflow",
     "processMetadataValues":              "ProcessMetadataValue",
     # ── Permissions & Security ───────────────────────────────────────────────
@@ -105,8 +105,10 @@ TYPE_MAP = {
     "userCriteria":                       "UserCriteria",
     "cleanDataServices":                  "CleanDataService",
     "dataCategoryGroups":                 "DataCategoryGroup",
+    "datacategorygroups":                  "DataCategoryGroup",
     "dataWeaveResources":                 "DataWeaveResource",
-    "apexEmailNotifications":             "ApexEmailNotification",
+    "apexEmailNotifications":             "ApexEmailNotifications",
+    "emailServicesAddresses":             "EmailServicesAddress",
     "postTemplates":                      "PostTemplate",
     "animationRules":                     "AnimationRule",
     "aiApplications":                     "AIApplication",
@@ -142,7 +144,7 @@ TYPE_MAP = {
     "analyticSnapshots":                  "AnalyticSnapshot",
     "reports":                            "Report",
     "dashboards":                         "Dashboard",
-    "analyticsDataflows":                 "DataflowJob",
+    "analyticsDataflows":                 "WaveDataflow",
     "waveApplications":                   "WaveApplication",
     "waveDashboards":                     "WaveDashboard",
     "waveDataflows":                      "WaveDataflow",
@@ -172,7 +174,7 @@ TYPE_MAP = {
     "documents":                          "Document",
     "letterheads":                        "Letterhead",
     "emailServicesAddresses":             "EmailServicesAddress",
-    "emailServicesConfigs":               "EmailServicesConfig",
+    "emailServicesConfigs":               "EmailServicesFunction",
     # ── Service Cloud ────────────────────────────────────────────────────────
     "callCenters":                        "CallCenter",
     "serviceChannels":                    "ServiceChannel",
@@ -221,6 +223,32 @@ TYPE_MAP = {
     "slackApps":                          "SlackApp",
     "enablementPrograms":                 "EnablementProgram",
     "enablementMeasureDefinitions":       "EnablementMeasureDefinition",
+    # ── Industries / Einstein / Org-specific New Types ─────────────────────
+    "ApplicationSubtypeDefinitions":       "ApplicationSubtypeDefinition",
+    "BusinessProcessTypeDefinitions":      "BusinessProcessTypeDefinition",
+    "ExplainabilityActionDefinitions":     "ExplainabilityActionDefinition",
+    "ExplainabilityActionVersions":        "ExplainabilityActionVersion",
+    "PlatformEventSubscriberConfigs":      "PlatformEventSubscriberConfig",
+    "actionPlanTemplates":                 "ActionPlanTemplate",
+    "actionableListDefinitions":           "ActionableListDefinition",
+    "appMenus":                            "AppMenu",
+    "certs":                               "Certificate",
+    "email":                               "EmailTemplate",
+    "emailservices":                       "EmailServicesFunction",
+    "emailServicesFunction":               "EmailServicesFunction",
+    "extlClntAppGlobalOauthSets":          "ExtlClntAppGlobalOauthSettings",
+    "extlClntAppOauthPolicies":            "ExtlClntAppOauthConfigurablePolicies",
+    "extlClntAppOauthSettings":            "ExtlClntAppOauthSettings",
+    "extlClntAppPolicies":                 "ExtlClntAppConfigurablePolicies",
+    "fieldRestrictionRules":               "FieldRestrictionRule",
+    "iframeWhiteListUrlSettings":          "IframeWhiteListUrlSettings",
+    "inboundCertificates":                 "InboundCertificate",
+    "profilePasswordPolicies":             "ProfilePasswordPolicy",
+    "profileSessionSettings":              "ProfileSessionSetting",
+    "recordActionDeployments":             "RecordActionDeployment",
+    "salesAgreementSettings":              "SalesAgreementSettings",
+    "timelineObjectDefinitions":           "TimelineObjectDefinition",
+    "campaignInfluenceModels":             "CampaignInfluenceModel",
     # ── Misc Deployable Types ────────────────────────────────────────────────
     "audience":                           "Audience",
     "audiences":                          "Audience",
@@ -265,6 +293,7 @@ TYPE_MAP = {
     "redirectWhitelistUrls":              "RedirectWhitelistUrl",
     "reportFolders":                      "ReportFolder",
     "samlSsoConfigs":                     "SamlSsoConfig",
+    "samlssoconfigs":                      "SamlSsoConfig",
     "searchLayouts":                      "SearchLayouts",
     "serviceAISetupDefinitions":          "ServiceAISetupDefinition",
     "serviceAISetupFields":               "ServiceAISetupField",
@@ -273,7 +302,7 @@ TYPE_MAP = {
     "synonymDictionaries":                "SynonymDictionary",
     "topicsForObjects":                   "TopicsForObjects",
     "transactionSecurityPolicies":        "TransactionSecurityPolicy",
-    "uiObjectRelationConfigs":            "UiObjectRelationConfig",
+    "uiObjectRelationConfigs":            "UIObjectRelationConfig",
     "userEngagementSettings":             "UserEngagementSettings",
     "userInterfaceSettings":              "UserInterfaceSettings",
     "waveAnalyticAssetCollections":       "WaveAnalyticAssetCollection",
@@ -343,8 +372,20 @@ def strip_suffix(name):
         r'|waveApplication|waveDashboard|waveDataflow|waveDataset|waveLens|waveRecipe|waveXmd'
         r'|webStore|webStoreTemplate|slackApp|enablementProgram'
         r'|settings|site|documentGenerationSetting|md|resource|asset|cls|trigger|page|component|app'
+        r'|apt|appMenu|campaignInfluenceModel|applicationSubtypeDefinition|businessProcessTypeDefinition'
+        r'|explainabilityActionDefinition|explainabilityActionVersion|platformEventSubscriberConfig'
+        r'|actionableListDefinition|iframeWhiteListUrlSettings|inboundCertificate'
+        r'|profilePasswordPolicy|profileSessionSetting|recordActionDeployment'
+        r'|salesAgreementSetting|timelineObjectDefinition|fieldRestrictionRule'
+        r'|ecaGlblOauth|ecaOauthPlcy|ecaOauth|ecaPlcy|ecaGlblOauthSettings|ecaOauthConfigurablePolicies|ecaConfigurablePolicies|deployment'
         r')-meta\.xml$'
-        r'|-meta\.xml$|\.xml$|\.cls$|\.trigger$|\.page$|\.component$|\.resource$|\.asset$|\.app$|\.networkBranding$|\.site$',
+        r'|-meta\.xml$|\.xml$|\.cls$|\.trigger$|\.page$|\.component$|\.resource$|\.asset$|\.app$|\.networkBranding$|\.site$|\.crt$|\.notifications$'
+        r'|\.apt$|\.appMenu$|\.campaignInfluenceModel$|\.applicationSubtypeDefinition$'
+        r'|\.businessProcessTypeDefinition$|\.explainabilityActionDefinition$|\.explainabilityActionVersion$'
+        r'|\.platformEventSubscriberConfig$|\.actionableListDefinition$|\.iframeWhiteListUrlSettings$'
+        r'|\.inboundCertificate$|\.profilePasswordPolicy$|\.profileSessionSetting$'
+        r'|\.recordActionDeployment$|\.salesAgreementSetting$|\.timelineObjectDefinition$'
+        r'|\.fieldRestrictionRule$|\.ecaGlblOauth$|\.ecaOauthPlcy$|\.ecaOauth$|\.ecaPlcy$|\.deployment$',
         '', name
     )
 
@@ -497,9 +538,13 @@ for f in changed_files:
             add("CustomLabels", "CustomLabels")
         continue
 
-    # settings — member = filename without suffix
+    # settings — only include if the file actually exists in the repo
     if folder == "settings":
-        add("Settings", strip_suffix(filename))
+        settings_path = os.path.join(build_sources, "force-app", "main", "default", "settings", filename)
+        if os.path.isfile(settings_path):
+            add("Settings", strip_suffix(filename))
+        else:
+            print(f"WARNING: settings file missing from repo, skipped: '{filename}'")
         continue
 
     # General flat types
@@ -509,7 +554,11 @@ for f in changed_files:
         continue
     meta_type = TYPE_MAP.get(folder)
     if meta_type:
-        add(meta_type, strip_suffix(filename))
+        file_path = os.path.join(build_sources, f.replace("/", os.sep))
+        if os.path.isfile(file_path):
+            add(meta_type, strip_suffix(filename))
+        else:
+            print(f"WARNING: file missing from repo, skipped: '{f}'")
     else:
         print(f"WARNING: unrecognized folder '{folder}' in path '{f}' – skipped")
 
