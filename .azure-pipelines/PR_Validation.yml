@@ -30,7 +30,7 @@ jobs:
           if [[ "$SOURCE_BRANCH" == feature/* && "$DEST_BRANCH" == "Dev"    ]]; then VALID="true"; fi
           if [[ "$SOURCE_BRANCH" == "Dev"  && "$DEST_BRANCH" == "QA"     ]]; then VALID="true"; fi
           if [[ "$SOURCE_BRANCH" == "QA"   && "$DEST_BRANCH" == "UAT"    ]]; then VALID="true"; fi
-          if [[ "$SOURCE_BRANCH" == "UAT"  && "$DEST_BRANCH" == "master" ]]; then VALID="true"; fi
+          if [[ "$SOURCE_BRANCH" == "UATCode"  && "$DEST_BRANCH" == "master" ]]; then VALID="true"; fi
 
           if [[ "$VALID" == "false" ]]; then
             echo "ERROR: Invalid PR branch pair '$SOURCE_BRANCH -> $DEST_BRANCH'"
