@@ -94,10 +94,9 @@ jobs:
 
       - script: |
           npm uninstall -g @salesforce/cli || true
-          # ISS-1263: Pin SF CLI version
-          npm install -g @salesforce/cli@2.56.7
+          npm install -g @salesforce/cli@latest
           sf version
-        displayName: "Install Salesforce CLI (Pinned)"
+        displayName: "Install Latest Salesforce CLI"
 
       - task: DownloadSecureFile@1
         name: jwtKey
@@ -323,10 +322,8 @@ jobs:
         displayName: "Display package.xml & Validation Configuration"
 
       - script: |
-          # ISS-1263: Pin Code Analyzer version
-          sf plugins install @salesforce/plugin-code-analyzer@5.4.0
-        displayName: "Install Salesforce Code Analyzer Plugin (Pinned)"
-
+          sf plugins install @salesforce/plugin-code-analyzer@latest
+        displayName: "Install Salesforce Code Analyzer Plugin"
       - script: |
           sf code-analyzer run \
             --target "$(Build.SourcesDirectory)/force-app" \
