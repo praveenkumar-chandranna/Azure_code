@@ -57,13 +57,13 @@ jobs:
             exit 1
           fi
 
-          echo "##vso[task.setvariable variable=ENVIRONMENT]$ENVIRONMENT"
-          echo "##vso[task.setvariable variable=SOURCE_BRANCH]$SOURCE_BRANCH"
-          echo "##vso[task.setvariable variable=TARGET_BRANCH]$TARGET_BRANCH"
+          echo "##vso[task.setvariable variable=ENVIRONMENT;isOutput=true]$ENVIRONMENT"
+          echo "##vso[task.setvariable variable=SOURCE_BRANCH;isOutput=true]$SOURCE_BRANCH"
+          echo "##vso[task.setvariable variable=TARGET_BRANCH;isOutput=true]$TARGET_BRANCH"
           if [[ "$ENVIRONMENT" == "QA" || "$ENVIRONMENT" == "UAT" ]]; then
-            echo "##vso[task.setvariable variable=TEST_LEVEL]NoTestRun"
+            echo "##vso[task.setvariable variable=TEST_LEVEL;isOutput=true]NoTestRun"
           else
-            echo "##vso[task.setvariable variable=TEST_LEVEL]RunLocalTests"
+            echo "##vso[task.setvariable variable=TEST_LEVEL;isOutput=true]RunLocalTests"
           fi
 
           if [[ -n "$VALIDATION_JOB_ID" && "$VALIDATION_JOB_ID" != "none" ]]; then
@@ -75,6 +75,7 @@ jobs:
           fi
           echo "Delta: $SOURCE_BRANCH -> $TARGET_BRANCH ($ENVIRONMENT org)"
         displayName: "Set Environment Variables"
+        name: SetEnvVars
 
       - checkout: self
         fetchDepth: 0
@@ -88,11 +89,10 @@ jobs:
 
       - script: |
           npm uninstall -g @salesforce/cli || true
-
-          npm install -g @salesforce/cli@latest
-
+          # ISS-1263: Pin SF CLI version
+          npm install -g @salesforce/cli@2.56.7
           sf version
-        displayName: "Install Latest Salesforce CLI"
+        displayName: "Install Latest Salesforce CLI (Pinned)"
 
       - task: DownloadSecureFile@1
         name: jwtKey
@@ -106,18 +106,19 @@ jobs:
       - script: |
           case "$(ENVIRONMENT)" in
             QA)
-              echo "##vso[task.setvariable variable=CLIENT_ID]$(SALESFORCE_CONSUMER_KEY_QA)"
-              echo "##vso[task.setvariable variable=SF_USERNAME]$(SFDX_AUTH_QA_USERNAME)"
+              # ISS-1261: Mark sensitive variables as secret to prevent log exposure
+              echo "##vso[task.setvariable variable=CLIENT_ID;issecret=true]$(SALESFORCE_CONSUMER_KEY_QA)"
+              echo "##vso[task.setvariable variable=SF_USERNAME;issecret=true]$(SFDX_AUTH_QA_USERNAME)"
               echo "##vso[task.setvariable variable=SF_LOGIN_URL]$(SANDBOX_URL)"
               ;;
             UAT)
-              echo "##vso[task.setvariable variable=CLIENT_ID]$(SALESFORCE_CONSUMER_KEY_UAT)"
-              echo "##vso[task.setvariable variable=SF_USERNAME]$(SFDX_AUTH_UAT_USERNAME)"
+              echo "##vso[task.setvariable variable=CLIENT_ID;issecret=true]$(SALESFORCE_CONSUMER_KEY_UAT)"
+              echo "##vso[task.setvariable variable=SF_USERNAME;issecret=true]$(SFDX_AUTH_UAT_USERNAME)"
               echo "##vso[task.setvariable variable=SF_LOGIN_URL]$(SANDBOX_URL)"
               ;;
             PROD)
-              echo "##vso[task.setvariable variable=CLIENT_ID]$(SALESFORCE_CONSUMER_KEY_PROD)"
-              echo "##vso[task.setvariable variable=SF_USERNAME]$(SFDX_AUTH_PROD_USERNAME)"
+              echo "##vso[task.setvariable variable=CLIENT_ID;issecret=true]$(SALESFORCE_CONSUMER_KEY_PROD)"
+              echo "##vso[task.setvariable variable=SF_USERNAME;issecret=true]$(SFDX_AUTH_PROD_USERNAME)"
               echo "##vso[task.setvariable variable=SF_LOGIN_URL]$(LOGIN_URL)"
               ;;
           esac
@@ -166,10 +167,6 @@ jobs:
           echo "Deployment tag created: $TAG_NAME"
         displayName: "Tag Successful Quick Deployment"
         condition: and(succeeded(), ne('${{ parameters.Validation_Job_Id }}', 'none'))
-
-      - script: echo "JWT key cleanup handled automatically by Azure DevOps secure file agent"
-        displayName: "JWT Key Cleanup (Quick Deploy)"
-        condition: and(always(), ne('${{ parameters.Validation_Job_Id }}', 'none'))
 
       # ── Delta package generation from git diff ──────────────────────────────
       - script: |
@@ -232,10 +229,11 @@ jobs:
             echo "ERROR: Package manifest not generated: $MANIFEST"
             exit 1
           fi
-          echo "##vso[task.setvariable variable=MANIFEST_PATH]$MANIFEST"
-          echo "##vso[task.setvariable variable=TC_PATH]$TC_PATH"
-          echo "##vso[task.setvariable variable=MC_PATH]$MC_PATH"
+          echo "##vso[task.setvariable variable=MANIFEST_PATH;isOutput=true]$MANIFEST"
+          echo "##vso[task.setvariable variable=TC_PATH;isOutput=true]$TC_PATH"
+          echo "##vso[task.setvariable variable=MC_PATH;isOutput=true]$MC_PATH"
         displayName: "Generate Delta package.xml & TestClass.txt"
+        name: GenArtifacts
         condition: and(succeeded(), eq('${{ parameters.Validation_Job_Id }}', 'none'))
         env:
           FEATURE_BRANCH: $(SOURCE_BRANCH)
@@ -251,21 +249,34 @@ jobs:
 
           if [[ "$(ENVIRONMENT)" == "QA" || "$(ENVIRONMENT)" == "UAT" ]]; then
             echo "Target is $(ENVIRONMENT) - bypassing test run (NoTestRun)"
-            echo "##vso[task.setvariable variable=TEST_LEVEL]NoTestRun"
-            echo "##vso[task.setvariable variable=TEST_CLASSES]"
+            echo "##vso[task.setvariable variable=TEST_LEVEL;isOutput=true]NoTestRun"
+            echo "##vso[task.setvariable variable=TEST_CLASSES;isOutput=true]"
 
           elif [[ "$HAS_APEX" -eq 0 ]]; then
-            # No Apex in delta - NoTestRun for all environments
-            echo "No Apex in delta - setting NoTestRun"
-            echo "##vso[task.setvariable variable=TEST_LEVEL]NoTestRun"
-            echo "##vso[task.setvariable variable=TEST_CLASSES]"
+            # No Apex in delta - check TestClass.txt for PROD, NoTestRun for lower orgs
+            if [[ "$(ENVIRONMENT)" == "PROD" ]]; then
+              if [[ -f "$(TC_PATH)" && -s "$(TC_PATH)" ]]; then
+                TC_CLASSES=$(paste -sd ' ' "$(TC_PATH)")
+                echo "No Apex in delta but PROD - using TestClass.txt: $TC_CLASSES"
+                echo "##vso[task.setvariable variable=TEST_LEVEL;isOutput=true]RunSpecifiedTests"
+                echo "##vso[task.setvariable variable=TEST_CLASSES;isOutput=true]$TC_CLASSES"
+              else
+                echo "No Apex in delta and no TestClass.txt - PROD enforcing RunLocalTests"
+                echo "##vso[task.setvariable variable=TEST_LEVEL;isOutput=true]RunLocalTests"
+                echo "##vso[task.setvariable variable=TEST_CLASSES;isOutput=true]"
+              fi
+            else
+              echo "No Apex in delta - setting NoTestRun"
+              echo "##vso[task.setvariable variable=TEST_LEVEL;isOutput=true]NoTestRun"
+              echo "##vso[task.setvariable variable=TEST_CLASSES;isOutput=true]"
+            fi
 
           elif [[ "$HAS_MAIN" == "true" && "$HAS_TEST" == "true" ]]; then
             # Main + test class both in delta
             TEST_CLASSES=$(paste -sd ' ' "$(TC_PATH)")
             echo "Main + test in delta - RunSpecifiedTests: $TEST_CLASSES"
-            echo "##vso[task.setvariable variable=TEST_LEVEL]RunSpecifiedTests"
-            echo "##vso[task.setvariable variable=TEST_CLASSES]$TEST_CLASSES"
+            echo "##vso[task.setvariable variable=TEST_LEVEL;isOutput=true]RunSpecifiedTests"
+            echo "##vso[task.setvariable variable=TEST_CLASSES;isOutput=true]$TEST_CLASSES"
 
           elif [[ "$HAS_MAIN" == "true" && "$HAS_TEST" == "false" ]]; then
             # Main class only - search repo for matching test class
@@ -281,15 +292,21 @@ jobs:
             done < "$(MC_PATH)"
             FOUND_TESTS=$(echo "$FOUND_TESTS" | xargs)
             if [[ -n "$FOUND_TESTS" ]]; then
-              echo "Found test classes: $FOUND_TESTS - RunSpecifiedTests"
-              echo "##vso[task.setvariable variable=TEST_LEVEL]RunSpecifiedTests"
-              echo "##vso[task.setvariable variable=TEST_CLASSES]$FOUND_TESTS"
+              echo "Found test classes from repo search: $FOUND_TESTS - RunSpecifiedTests"
+              echo "##vso[task.setvariable variable=TEST_LEVEL;isOutput=true]RunSpecifiedTests"
+              echo "##vso[task.setvariable variable=TEST_CLASSES;isOutput=true]$FOUND_TESTS"
+            elif [[ -f "$(TC_PATH)" && -s "$(TC_PATH)" ]]; then
+              # Fallback: use TestClass.txt from manifest
+              TC_CLASSES=$(paste -sd ' ' "$(TC_PATH)")
+              echo "No repo match found - falling back to TestClass.txt: $TC_CLASSES"
+              echo "##vso[task.setvariable variable=TEST_LEVEL;isOutput=true]RunSpecifiedTests"
+              echo "##vso[task.setvariable variable=TEST_CLASSES;isOutput=true]$TC_CLASSES"
             elif [[ "$(ENVIRONMENT)" == "PROD" ]]; then
-              echo "No test class found in repo - PROD falling back to RunLocalTests"
-              echo "##vso[task.setvariable variable=TEST_LEVEL]RunLocalTests"
-              echo "##vso[task.setvariable variable=TEST_CLASSES]"
+              echo "No test class found in repo or TestClass.txt - PROD falling back to RunLocalTests"
+              echo "##vso[task.setvariable variable=TEST_LEVEL;isOutput=true]RunLocalTests"
+              echo "##vso[task.setvariable variable=TEST_CLASSES;isOutput=true]"
             else
-              echo "ERROR: Main class exists in delta but no test class found in repo."
+              echo "ERROR: Main class exists in delta but no test class found in repo or TestClass.txt."
               echo "Please create a test class for the main class before deploying."
               exit 1
             fi
@@ -298,15 +315,24 @@ jobs:
             # Only test class in delta - run that test class directly
             TEST_CLASSES=$(paste -sd ' ' "$(TC_PATH)")
             echo "Only test class in delta - RunSpecifiedTests: $TEST_CLASSES"
-            echo "##vso[task.setvariable variable=TEST_LEVEL]RunSpecifiedTests"
-            echo "##vso[task.setvariable variable=TEST_CLASSES]$TEST_CLASSES"
+            echo "##vso[task.setvariable variable=TEST_LEVEL;isOutput=true]RunSpecifiedTests"
+            echo "##vso[task.setvariable variable=TEST_CLASSES;isOutput=true]$TEST_CLASSES"
 
           else
-            echo "No main or test class in delta - setting NoTestRun"
-            echo "##vso[task.setvariable variable=TEST_LEVEL]NoTestRun"
-            echo "##vso[task.setvariable variable=TEST_CLASSES]"
+            # No main or test class in delta
+            if [[ "$(ENVIRONMENT)" == "PROD" && -f "$(TC_PATH)" && -s "$(TC_PATH)" ]]; then
+              TC_CLASSES=$(paste -sd ' ' "$(TC_PATH)")
+              echo "No main/test class in delta but PROD - using TestClass.txt: $TC_CLASSES"
+              echo "##vso[task.setvariable variable=TEST_LEVEL;isOutput=true]RunSpecifiedTests"
+              echo "##vso[task.setvariable variable=TEST_CLASSES;isOutput=true]$TC_CLASSES"
+            else
+              echo "No main or test class in delta - setting NoTestRun"
+              echo "##vso[task.setvariable variable=TEST_LEVEL;isOutput=true]NoTestRun"
+              echo "##vso[task.setvariable variable=TEST_CLASSES;isOutput=true]"
+            fi
           fi
         displayName: "Resolve Test Classes from Delta"
+        name: ResolveTests
         condition: and(succeeded(), eq('${{ parameters.Validation_Job_Id }}', 'none'))
 
       - script: |
@@ -321,8 +347,9 @@ jobs:
         condition: and(succeeded(), eq('${{ parameters.Validation_Job_Id }}', 'none'))
 
       - script: |
-          sf plugins install @salesforce/plugin-code-analyzer@latest
-        displayName: "Install Salesforce Code Analyzer Plugin"
+          # ISS-1263: Pin Code Analyzer version
+          sf plugins install @salesforce/plugin-code-analyzer@5.4.0
+        displayName: "Install Salesforce Code Analyzer Plugin (Pinned)"
         condition: and(succeeded(), eq('${{ parameters.Validation_Job_Id }}', 'none'))
 
       - script: |
@@ -434,52 +461,53 @@ jobs:
           targetPath: "$(Build.SourcesDirectory)/scanner-results.html"
           artifact: "code-analyzer-results_$(SCAN_TS)"
 
-      # ── Validate delta package ──────────────────────────────────────────────
-      # - script: |
-      #     set +e
-      #     RESULTS_DIR="$(Build.SourcesDirectory)/test-results"
-      #     mkdir -p "$RESULTS_DIR"
-      #     CMD=(sf project deploy start \
-      #       --dry-run \
-      #       --manifest "$(MANIFEST_PATH)" \
-      #       --target-org "$(SF_USERNAME)" \
-      #       --test-level "$(TEST_LEVEL)" \
-      #       --wait 30 \
-      #       --ignore-warnings \
-      #       --verbose)
-      #     if [[ "$(TEST_LEVEL)" != "NoTestRun" ]]; then
-      #       CMD+=(--coverage-formatters json --results-dir "$RESULTS_DIR")
-      #     fi
-      #     if [[ "$(TEST_LEVEL)" == "RunSpecifiedTests" ]]; then
-      #       CMD+=(--tests $(TEST_CLASSES))
-      #     fi
-      #     echo "Running: ${CMD[@]}"
-      #     "${CMD[@]}"
-      #     VALIDATE_EXIT=${PIPESTATUS[0]}
-      #     set -e
-      #     [[ "$VALIDATE_EXIT" != "0" ]] && { echo "VALIDATION FAILED"; exit 1; }
-      #     echo "VALIDATION PASSED"
-      #   displayName: "Validate Delta Deployment"
+      # ── Validate delta package (PROD only) ─────────────────────────────────
+      - script: |
+          set +e
+          RESULTS_DIR="$(Build.SourcesDirectory)/test-results"
+          mkdir -p "$RESULTS_DIR"
+          CMD=(sf project deploy start \
+            --dry-run \
+            --manifest "$(MANIFEST_PATH)" \
+            --target-org "$(SF_USERNAME)" \
+            --test-level "$(TEST_LEVEL)" \
+            --wait 30 \
+            --ignore-warnings \
+            --verbose)
+          if [[ "$(TEST_LEVEL)" != "NoTestRun" ]]; then
+            CMD+=(--coverage-formatters json --results-dir "$RESULTS_DIR")
+          fi
+          if [[ "$(TEST_LEVEL)" == "RunSpecifiedTests" ]]; then
+            CMD+=(--tests $(TEST_CLASSES))
+          fi
+          echo "Running: ${CMD[@]}"
+          "${CMD[@]}"
+          VALIDATE_EXIT=${PIPESTATUS[0]}
+          set -e
+          [[ "$VALIDATE_EXIT" != "0" ]] && { echo "VALIDATION FAILED"; exit 1; }
+          echo "VALIDATION PASSED"
+        displayName: "Validate Delta Deployment (PROD)"
+        condition: and(succeeded(), eq('${{ parameters.Validation_Job_Id }}', 'none'), eq('${{ parameters.environment }}', 'PROD'))
 
-      # ── Coverage check post-validation (reads from local results dir) ───────
-      # - script: |
-      #     APEX_CLASSES=""
-      #     if [[ -f "$(MC_PATH)" && -s "$(MC_PATH)" ]]; then
-      #       APEX_CLASSES=$(paste -sd ',' "$(MC_PATH)")
-      #     fi
-      #     if [[ -z "$APEX_CLASSES" ]]; then
-      #       echo "No main classes in delta - skipping coverage check"
-      #       exit 0
-      #     fi
-      #     echo "Checking coverage for: $APEX_CLASSES"
-      #     python3 "$(Build.SourcesDirectory)/scripts/check_coverage.py" \
-      #       --mode local \
-      #       --results-dir "$(Build.SourcesDirectory)/test-results" \
-      #       --classes "$APEX_CLASSES"
-      #   displayName: "Check 85% Per-Class Coverage (Post-Validation)"
-      #   condition: and(succeeded(), ne(variables['TEST_LEVEL'], 'NoTestRun'))
+      # ── Coverage check pre-deploy gate (PROD only) ──────────────────────────
+      - script: |
+          APEX_CLASSES=""
+          if [[ -f "$(MC_PATH)" && -s "$(MC_PATH)" ]]; then
+            APEX_CLASSES=$(paste -sd ',' "$(MC_PATH)")
+          fi
+          if [[ -z "$APEX_CLASSES" ]]; then
+            echo "No main classes in delta - skipping coverage check"
+            exit 0
+          fi
+          echo "Checking coverage for: $APEX_CLASSES"
+          python3 "$(Build.SourcesDirectory)/scripts/check_coverage.py" \
+            --mode local \
+            --results-dir "$(Build.SourcesDirectory)/test-results" \
+            --classes "$APEX_CLASSES"
+        displayName: "Check 85% Per-Class Coverage (Pre-Deploy Gate, PROD)"
+        condition: and(succeeded(), eq('${{ parameters.Validation_Job_Id }}', 'none'), eq('${{ parameters.environment }}', 'PROD'), ne(variables['TEST_LEVEL'], 'NoTestRun'))
 
-      # ── Deploy delta package ────────────────────────────────────────────────
+      # ── Deploy delta package (all environments) ────────────────────────────
       - script: |
           set +e
           RESULTS_DIR="$(Build.SourcesDirectory)/test-results"
@@ -503,9 +531,9 @@ jobs:
           [[ "$DEPLOY_EXIT" != "0" ]] && { echo "DEPLOYMENT FAILED"; exit 1; }
           echo "DEPLOYMENT SUCCEEDED"
         displayName: "Deploy Delta to Salesforce Org"
-        condition: and(succeeded(), eq('${{ parameters.Validation_Job_Id }}', 'none'))
+        condition: and(succeeded(), eq('${{ parameters.Validation_Job_Id }}', 'none'), ne('${{ parameters.environment }}', 'PROD'))
 
-      # ── Tag successful deployment immediately after deploy ─────────────────
+      # ── Tag successful deployment ───────────────────────────────────────────
       - script: |
           git config user.email "$(GIT_USER_EMAIL)"
           git config user.name  "$(GIT_USER_NAME)"
@@ -515,26 +543,9 @@ jobs:
           git push origin "$TAG_NAME"
           echo "Deployment tag created: $TAG_NAME"
         displayName: "Tag Successful Deployment"
-        condition: and(succeeded(), eq('${{ parameters.Validation_Job_Id }}', 'none'))
+        condition: and(succeeded(), eq('${{ parameters.Validation_Job_Id }}', 'none'), ne('${{ parameters.environment }}', 'PROD'))
 
-      # ── Coverage check post-deployment ───────────────────────────────────
-      - script: |
-          APEX_CLASSES=""
-          if [[ -f "$(MC_PATH)" && -s "$(MC_PATH)" ]]; then
-            APEX_CLASSES=$(paste -sd ',' "$(MC_PATH)")
-          fi
-          if [[ -z "$APEX_CLASSES" ]]; then
-            echo "No main classes in delta - skipping coverage check"
-            exit 0
-          fi
-          echo "Checking coverage for: $APEX_CLASSES"
-          python3 "$(Build.SourcesDirectory)/scripts/check_coverage.py" \
-            --mode local \
-            --results-dir "$(Build.SourcesDirectory)/test-results" \
-            --classes "$APEX_CLASSES"
-        displayName: "Check 85% Per-Class Coverage (Post-Deployment)"
-        condition: and(succeeded(), eq('${{ parameters.Validation_Job_Id }}', 'none'), ne(variables['TEST_LEVEL'], 'NoTestRun'))
-
+      # ── Create PROD versioned tag (delta and quick deploy) ─────────────────
       - script: |
           DATE_SUFFIX=$(TZ='Asia/Kolkata' date +'%d_%m_%Y')
           git config user.email "$(GIT_USER_EMAIL)"
@@ -548,31 +559,130 @@ jobs:
             NEXT_VERSION="v0.${NEXT_MINOR}"
           fi
           TAG_NAME="PROD_${DATE_SUFFIX}_${NEXT_VERSION}"
-          git tag -a "$TAG_NAME" -m "PROD deployment ${NEXT_VERSION} on $(TZ='Asia/Kolkata' date +'%d-%m-%Y') via Azure DevOps"
+          DEPLOY_TYPE=$([[ "${{ parameters.Validation_Job_Id }}" != "none" ]] && echo "quick deployment" || echo "deployment")
+          git tag -a "$TAG_NAME" -m "PROD ${DEPLOY_TYPE} ${NEXT_VERSION} on $(TZ='Asia/Kolkata' date +'%d-%m-%Y') via Azure DevOps"
           git push origin "$TAG_NAME"
           echo "Tag created: $TAG_NAME"
-        displayName: "Create PROD Deployment Tag"
-        condition: and(succeeded(), eq('${{ parameters.Validation_Job_Id }}', 'none'), eq('${{ parameters.environment }}', 'PROD'))
-
-      - script: |
-          DATE_SUFFIX=$(TZ='Asia/Kolkata' date +'%d_%m_%Y')
-          git config user.email "$(GIT_USER_EMAIL)"
-          git config user.name  "$(GIT_USER_NAME)"
-          EXISTING=$(git tag -l "PROD_*" | sort -V | tail -1)
-          if [[ -z "$EXISTING" ]]; then
-            NEXT_VERSION="v0.1"
-          else
-            LAST_MINOR=$(echo "$EXISTING" | grep -oP '(?<=_v0\.)[0-9]+')
-            NEXT_MINOR=$((LAST_MINOR + 1))
-            NEXT_VERSION="v0.${NEXT_MINOR}"
-          fi
-          TAG_NAME="PROD_${DATE_SUFFIX}_${NEXT_VERSION}"
-          git tag -a "$TAG_NAME" -m "PROD quick deployment ${NEXT_VERSION} on $(TZ='Asia/Kolkata' date +'%d-%m-%Y') via Azure DevOps"
-          git push origin "$TAG_NAME"
-          echo "Tag created: $TAG_NAME"
-        displayName: "Create PROD Deployment Tag (Quick Deploy)"
-        condition: and(succeeded(), ne('${{ parameters.Validation_Job_Id }}', 'none'), eq('${{ parameters.environment }}', 'PROD'))
+        displayName: "Create PROD Versioned Tag"
+        condition: and(succeeded(), eq('${{ parameters.environment }}', 'PROD'))
 
       - script: echo "JWT key cleanup handled automatically by Azure DevOps secure file agent"
         displayName: "JWT Key Cleanup"
-        condition: and(always(), eq('${{ parameters.Validation_Job_Id }}', 'none'))
+        condition: always()
+
+  - deployment: Deploy_PROD
+    displayName: "Deploy to PROD (with Approval Gate)"
+    dependsOn: Deployment_Build
+    condition: and(succeeded(), eq('${{ parameters.environment }}', 'PROD'), eq('${{ parameters.Validation_Job_Id }}', 'none'))
+    environment: PROD
+    variables:
+      ENVIRONMENT:    $[ dependencies.Deployment_Build.outputs['SetEnvVars.ENVIRONMENT'] ]
+      SOURCE_BRANCH:  $[ dependencies.Deployment_Build.outputs['SetEnvVars.SOURCE_BRANCH'] ]
+      TARGET_BRANCH:  $[ dependencies.Deployment_Build.outputs['SetEnvVars.TARGET_BRANCH'] ]
+      MANIFEST_PATH:  $[ dependencies.Deployment_Build.outputs['GenArtifacts.MANIFEST_PATH'] ]
+      TC_PATH:        $[ dependencies.Deployment_Build.outputs['GenArtifacts.TC_PATH'] ]
+      MC_PATH:        $[ dependencies.Deployment_Build.outputs['GenArtifacts.MC_PATH'] ]
+      TEST_LEVEL:     $[ dependencies.Deployment_Build.outputs['ResolveTests.TEST_LEVEL'] ]
+      TEST_CLASSES:   $[ dependencies.Deployment_Build.outputs['ResolveTests.TEST_CLASSES'] ]
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+            - checkout: self
+              fetchDepth: 0
+              persistCredentials: true
+
+            - task: UseNode@1
+              displayName: "Setup Node.js 22"
+              inputs:
+                versionSource: 'spec'
+                version: '22.x'
+
+            - script: |
+                npm uninstall -g @salesforce/cli || true
+                npm install -g @salesforce/cli@2.56.7
+                sf version
+              displayName: "Install Salesforce CLI (Pinned)"
+
+            - task: DownloadSecureFile@1
+              name: jwtKey
+              displayName: "Download JWT Key Secure File"
+              inputs:
+                secureFile: "server.key"
+
+            - script: chmod 600 "$(jwtKey.secureFilePath)"
+              displayName: "Set JWT Key Permissions"
+
+            - script: |
+                echo "##vso[task.setvariable variable=CLIENT_ID;issecret=true]$(SALESFORCE_CONSUMER_KEY_PROD)"
+                echo "##vso[task.setvariable variable=SF_USERNAME;issecret=true]$(SFDX_AUTH_PROD_USERNAME)"
+                echo "##vso[task.setvariable variable=SF_LOGIN_URL]$(LOGIN_URL)"
+              displayName: "Set PROD Org Credentials"
+
+            - script: sf org logout --all --no-prompt || true
+              displayName: "Clear Prior Salesforce Sessions"
+
+            - script: |
+                sf org login jwt \
+                  --client-id "$(CLIENT_ID)" \
+                  --jwt-key-file "$(jwtKey.secureFilePath)" \
+                  --username "$(SF_USERNAME)" \
+                  --instance-url "$(SF_LOGIN_URL)" \
+                  --set-default
+              displayName: "Authenticate to PROD Org"
+
+            - script: |
+                set +e
+                RESULTS_DIR="$(Build.SourcesDirectory)/test-results"
+                mkdir -p "$RESULTS_DIR"
+                CMD=(sf project deploy start \
+                  --manifest "$(MANIFEST_PATH)" \
+                  --target-org "$(SF_USERNAME)" \
+                  --test-level "$(TEST_LEVEL)" \
+                  --wait 120 \
+                  --ignore-conflicts)
+                if [[ "$(TEST_LEVEL)" != "NoTestRun" ]]; then
+                  CMD+=(--coverage-formatters json --results-dir "$RESULTS_DIR")
+                fi
+                if [[ "$(TEST_LEVEL)" == "RunSpecifiedTests" && -n "$(TEST_CLASSES)" ]]; then
+                  CMD+=(--tests $(TEST_CLASSES))
+                fi
+                echo "Running: ${CMD[@]}"
+                "${CMD[@]}"
+                DEPLOY_EXIT=${PIPESTATUS[0]}
+                set -e
+                [[ "$DEPLOY_EXIT" != "0" ]] && { echo "DEPLOYMENT FAILED"; exit 1; }
+                echo "DEPLOYMENT SUCCEEDED"
+              displayName: "Deploy Delta to PROD Org"
+
+            - script: |
+                git config user.email "$(GIT_USER_EMAIL)"
+                git config user.name  "$(GIT_USER_NAME)"
+                git fetch --tags
+                TAG_NAME="DEPLOYED_PROD_$(Build.BuildId)"
+                git tag -a "$TAG_NAME" -m "Successful PROD deployment - Build $(Build.BuildId)" origin/$(TARGET_BRANCH)
+                git push origin "$TAG_NAME"
+                echo "Deployment tag created: $TAG_NAME"
+              displayName: "Tag Successful PROD Deployment"
+
+            - script: |
+                DATE_SUFFIX=$(TZ='Asia/Kolkata' date +'%d_%m_%Y')
+                git config user.email "$(GIT_USER_EMAIL)"
+                git config user.name  "$(GIT_USER_NAME)"
+                EXISTING=$(git tag -l "PROD_*" | sort -V | tail -1)
+                if [[ -z "$EXISTING" ]]; then
+                  NEXT_VERSION="v0.1"
+                else
+                  LAST_MINOR=$(echo "$EXISTING" | grep -oP '(?<=_v0\.)[0-9]+')
+                  NEXT_MINOR=$((LAST_MINOR + 1))
+                  NEXT_VERSION="v0.${NEXT_MINOR}"
+                fi
+                TAG_NAME="PROD_${DATE_SUFFIX}_${NEXT_VERSION}"
+                git tag -a "$TAG_NAME" -m "PROD deployment ${NEXT_VERSION} on $(TZ='Asia/Kolkata' date +'%d-%m-%Y') via Azure DevOps"
+                git push origin "$TAG_NAME"
+                echo "Tag created: $TAG_NAME"
+              displayName: "Create PROD Versioned Tag"
+
+            - script: echo "JWT key cleanup handled automatically by Azure DevOps secure file agent"
+              displayName: "JWT Key Cleanup"
+              condition: always()

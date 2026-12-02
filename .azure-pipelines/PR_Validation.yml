@@ -19,17 +19,30 @@ jobs:
     displayName: "Check PR Branch Pair"
     steps:
       - script: |
-          SOURCE_BRANCH="$(System.PullRequest.SourceBranch)"
+          # ISS-0297: Read branch names via environment variables, never macro-expand into shell
+          SOURCE_BRANCH="$RAW_SOURCE_BRANCH"
           SOURCE_BRANCH="${SOURCE_BRANCH##refs/heads/}"
-          DEST_BRANCH="$(System.PullRequest.TargetBranch)"
+          DEST_BRANCH="$RAW_DEST_BRANCH"
           DEST_BRANCH="${DEST_BRANCH##refs/heads/}"
+
+          # ISS-0297: Allowlist validation - reject branch names with unsafe characters
+          BRANCH_PATTERN='^[A-Za-z0-9._/-]+$'
+          if ! [[ "$SOURCE_BRANCH" =~ $BRANCH_PATTERN ]]; then
+            echo "ERROR: Source branch name contains invalid characters: '$SOURCE_BRANCH'"
+            exit 1
+          fi
+          if ! [[ "$DEST_BRANCH" =~ $BRANCH_PATTERN ]]; then
+            echo "ERROR: Destination branch name contains invalid characters: '$DEST_BRANCH'"
+            exit 1
+          fi
+
           echo "PR: $SOURCE_BRANCH -> $DEST_BRANCH"
 
-          # Enforce valid pairs only: feature/*->Dev, Dev->QA, QA->UAT, UAT->master
+          # ISS-1265: Enforce valid pairs - exit non-zero for invalid combinations
           VALID="false"
           if [[ "$SOURCE_BRANCH" == feature/* && "$DEST_BRANCH" == "Dev"    ]]; then VALID="true"; fi
-          if [[ "$SOURCE_BRANCH" == "Dev"  && "$DEST_BRANCH" == "QA"     ]]; then VALID="true"; fi
-          if [[ "$SOURCE_BRANCH" == "QA"   && "$DEST_BRANCH" == "UAT"    ]]; then VALID="true"; fi
+          if [[ "$SOURCE_BRANCH" == "Dev"      && "$DEST_BRANCH" == "QA"     ]]; then VALID="true"; fi
+          if [[ "$SOURCE_BRANCH" == "QA"       && "$DEST_BRANCH" == "UAT"    ]]; then VALID="true"; fi
           if [[ "$SOURCE_BRANCH" == "UATCode"  && "$DEST_BRANCH" == "master" ]]; then VALID="true"; fi
 
           if [[ "$VALID" == "false" ]]; then
@@ -37,6 +50,7 @@ jobs:
             echo "Allowed pairs: feature/*->Dev | Dev->QA | QA->UAT | UAT->master"
             echo "##vso[task.setvariable variable=should_validate;isOutput=true]false"
             echo "##vso[task.setvariable variable=invalid_pair;isOutput=true]true"
+            exit 1
           else
             echo "Valid PR pair - proceeding with validation"
             echo "##vso[task.setvariable variable=should_validate;isOutput=true]true"
@@ -44,6 +58,9 @@ jobs:
           fi
         displayName: "Verify PR Branch Pair"
         name: verify
+        env:
+          RAW_SOURCE_BRANCH: $(System.PullRequest.SourceBranch)
+          RAW_DEST_BRANCH: $(System.PullRequest.TargetBranch)
 
   - job: notify_invalid_pair
     displayName: "Notify - Invalid Branch Pair"
@@ -77,11 +94,10 @@ jobs:
 
       - script: |
           npm uninstall -g @salesforce/cli || true
-
-          npm install -g @salesforce/cli@latest
-
+          # ISS-1263: Pin SF CLI version
+          npm install -g @salesforce/cli@2.56.7
           sf version
-        displayName: "Install Latest Salesforce CLI"
+        displayName: "Install Salesforce CLI (Pinned)"
 
       - task: DownloadSecureFile@1
         name: jwtKey
@@ -93,36 +109,40 @@ jobs:
         displayName: "Set JWT Key Permissions"
 
       - script: |
-          SOURCE_BRANCH="$(System.PullRequest.SourceBranch)"
+          # ISS-0297: Read via env vars, never inline macro expansion into shell
+          SOURCE_BRANCH="$RAW_SOURCE_BRANCH"
           SOURCE_BRANCH="${SOURCE_BRANCH##refs/heads/}"
-          DEST_BRANCH="$(System.PullRequest.TargetBranch)"
+          DEST_BRANCH="$RAW_DEST_BRANCH"
           DEST_BRANCH="${DEST_BRANCH##refs/heads/}"
           echo "##vso[task.setvariable variable=SOURCE_BRANCH]$SOURCE_BRANCH"
           echo "##vso[task.setvariable variable=DEST_BRANCH]$DEST_BRANCH"
           echo "Source: $SOURCE_BRANCH -> Target: $DEST_BRANCH"
         displayName: "Set Source and Destination Branch"
+        env:
+          RAW_SOURCE_BRANCH: $(System.PullRequest.SourceBranch)
+          RAW_DEST_BRANCH: $(System.PullRequest.TargetBranch)
 
       - script: |
           case "$(DEST_BRANCH)" in
             Dev)
-              echo "##vso[task.setvariable variable=SF_USERNAME]$(SFDX_AUTH_DEV_USERNAME)"
+              echo "##vso[task.setvariable variable=SF_USERNAME;issecret=true]$(SFDX_AUTH_DEV_USERNAME)"
               echo "##vso[task.setvariable variable=SF_INSTANCE_URL]$(SANDBOX_URL)"
-              echo "##vso[task.setvariable variable=SF_CLIENT_ID]$(SALESFORCE_CONSUMER_KEY_DEV)"
+              echo "##vso[task.setvariable variable=SF_CLIENT_ID;issecret=true]$(SALESFORCE_CONSUMER_KEY_DEV)"
               ;;
             QA)
-              echo "##vso[task.setvariable variable=SF_USERNAME]$(SFDX_AUTH_QA_USERNAME)"
+              echo "##vso[task.setvariable variable=SF_USERNAME;issecret=true]$(SFDX_AUTH_QA_USERNAME)"
               echo "##vso[task.setvariable variable=SF_INSTANCE_URL]$(SANDBOX_URL)"
-              echo "##vso[task.setvariable variable=SF_CLIENT_ID]$(SALESFORCE_CONSUMER_KEY_QA)"
+              echo "##vso[task.setvariable variable=SF_CLIENT_ID;issecret=true]$(SALESFORCE_CONSUMER_KEY_QA)"
               ;;
             UAT)
-              echo "##vso[task.setvariable variable=SF_USERNAME]$(SFDX_AUTH_UAT_USERNAME)"
+              echo "##vso[task.setvariable variable=SF_USERNAME;issecret=true]$(SFDX_AUTH_UAT_USERNAME)"
               echo "##vso[task.setvariable variable=SF_INSTANCE_URL]$(SANDBOX_URL)"
-              echo "##vso[task.setvariable variable=SF_CLIENT_ID]$(SALESFORCE_CONSUMER_KEY_UAT)"
+              echo "##vso[task.setvariable variable=SF_CLIENT_ID;issecret=true]$(SALESFORCE_CONSUMER_KEY_UAT)"
               ;;
             master)
-              echo "##vso[task.setvariable variable=SF_USERNAME]$(SFDX_AUTH_PROD_USERNAME)"
+              echo "##vso[task.setvariable variable=SF_USERNAME;issecret=true]$(SFDX_AUTH_PROD_USERNAME)"
               echo "##vso[task.setvariable variable=SF_INSTANCE_URL]$(LOGIN_URL)"
-              echo "##vso[task.setvariable variable=SF_CLIENT_ID]$(SALESFORCE_CONSUMER_KEY_PROD)"
+              echo "##vso[task.setvariable variable=SF_CLIENT_ID;issecret=true]$(SALESFORCE_CONSUMER_KEY_PROD)"
               ;;
             *)
               echo "Invalid target branch: $(DEST_BRANCH)"
@@ -303,8 +323,9 @@ jobs:
         displayName: "Display package.xml & Validation Configuration"
 
       - script: |
-          sf plugins install @salesforce/plugin-code-analyzer@latest
-        displayName: "Install Salesforce Code Analyzer Plugin"
+          # ISS-1263: Pin Code Analyzer version
+          sf plugins install @salesforce/plugin-code-analyzer@5.4.0
+        displayName: "Install Salesforce Code Analyzer Plugin (Pinned)"
 
       - script: |
           sf code-analyzer run \

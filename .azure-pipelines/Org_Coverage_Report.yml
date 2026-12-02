@@ -35,9 +35,10 @@ jobs:
           version: "22.x"
 
       - script: |
-          npm install -g @salesforce/cli@latest
+          # ISS-1263: Pin SF CLI version
+          npm install -g @salesforce/cli@2.56.7
           sf version
-        displayName: "Install Salesforce CLI"
+        displayName: "Install Salesforce CLI (Pinned)"
 
       - script: pip install openpyxl --quiet
         displayName: "Install Python Dependencies"
@@ -80,7 +81,7 @@ jobs:
         displayName: "Refresh TestClass.txt from QA Org"
 
       - script: |
-          set +e
+          # ISS-1264: Propagate exit code - do not swallow test failures
           RESULTS_DIR="$(Build.SourcesDirectory)/test-results-qa"
           mkdir -p "$RESULTS_DIR"
           sf apex run test \
@@ -90,7 +91,6 @@ jobs:
             --code-coverage \
             --output-dir "$RESULTS_DIR" \
             --wait 120
-          exit 0
         displayName: "Run All Tests in QA Org (RunLocalTests)"
 
       - script: |
@@ -101,6 +101,7 @@ jobs:
         displayName: "Set Timestamp - QA"
 
       - bash: |
+          # ISS-1264: Propagate exit code from coverage script
           set +e
           python3 "$(Build.SourcesDirectory)/scripts/org_coverage_report.py" \
             --username   "$(SFDX_AUTH_QA_USERNAME)" \
@@ -115,7 +116,7 @@ jobs:
           [[ -f "$MD"   ]] && echo "##vso[task.setvariable variable=MD_EXISTS_QA]true"   || echo "##vso[task.setvariable variable=MD_EXISTS_QA]false"
           echo "--- Output files ---"
           ls -lh "$(Build.SourcesDirectory)/coverage-report-"* 2>/dev/null || echo "No coverage report files found"
-          exit 0
+          exit $COVERAGE_EXIT
         displayName: "Run Coverage Report - QA"
         env:
           REPORT_TIME: $(IST_TIME_QA)
@@ -177,9 +178,10 @@ jobs:
           version: "22.x"
 
       - script: |
-          npm install -g @salesforce/cli@latest
+          # ISS-1263: Pin SF CLI version
+          npm install -g @salesforce/cli@2.56.7
           sf version
-        displayName: "Install Salesforce CLI"
+        displayName: "Install Salesforce CLI (Pinned)"
 
       - script: pip install openpyxl --quiet
         displayName: "Install Python Dependencies"
@@ -222,7 +224,7 @@ jobs:
         displayName: "Refresh TestClass.txt from UAT Org"
 
       - script: |
-          set +e
+          # ISS-1264: Propagate exit code - do not swallow test failures
           RESULTS_DIR="$(Build.SourcesDirectory)/test-results-uat"
           mkdir -p "$RESULTS_DIR"
           sf apex run test \
@@ -232,7 +234,6 @@ jobs:
             --code-coverage \
             --output-dir "$RESULTS_DIR" \
             --wait 120
-          exit 0
         displayName: "Run All Tests in UAT Org (RunLocalTests)"
 
       - script: |
@@ -243,6 +244,7 @@ jobs:
         displayName: "Set Timestamp - UAT"
 
       - bash: |
+          # ISS-1264: Propagate exit code from coverage script
           set +e
           python3 "$(Build.SourcesDirectory)/scripts/org_coverage_report.py" \
             --username   "$(SFDX_AUTH_UAT_USERNAME)" \
@@ -257,7 +259,7 @@ jobs:
           [[ -f "$MD"   ]] && echo "##vso[task.setvariable variable=MD_EXISTS_UAT]true"   || echo "##vso[task.setvariable variable=MD_EXISTS_UAT]false"
           echo "--- Output files ---"
           ls -lh "$(Build.SourcesDirectory)/coverage-report-"* 2>/dev/null || echo "No coverage report files found"
-          exit 0
+          exit $COVERAGE_EXIT
         displayName: "Run Coverage Report - UAT"
         env:
           REPORT_TIME: $(IST_TIME_UAT)
