@@ -18,8 +18,7 @@ pool:
   vmImage: ubuntu-latest
 
 jobs:
-
-# ── JOB 1: QA branch -> QA org ─────────────────────────────────────────────
+  # JOB 1: QA branch -> QA org
   - job: Coverage_QA
     displayName: "QA Branch - Run Tests & Coverage Report"
     timeoutInMinutes: 180
@@ -35,7 +34,6 @@ jobs:
           version: "22.x"
 
       - script: |
-          # ISS-1263: Pin SF CLI version
           npm install -g @salesforce/cli@latest
           sf version
         displayName: "Install Salesforce CLI"
@@ -73,25 +71,53 @@ jobs:
           if jq -e '.result.records' /tmp/qa_test_classes.json > /dev/null 2>&1; then
             jq -r '[.result.records[].Name] | join(" ")' /tmp/qa_test_classes.json \
               > "$(Build.SourcesDirectory)/TestClass.txt"
-            echo "TestClass.txt updated: $(wc -w < $(Build.SourcesDirectory)/TestClass.txt) test classes"
+            echo "TestClass.txt updated: $(wc -w < "$(Build.SourcesDirectory)/TestClass.txt") test classes"
           else
-            echo "WARNING: Could not parse test class list - jq error:"
+            echo "WARNING: Could not parse test class list"
             cat /tmp/qa_test_classes.json
           fi
         displayName: "Refresh TestClass.txt from QA Org"
 
-      - script: |
-          # ISS-1264: Propagate exit code - do not swallow test failures
+      - bash: |
+          set +e
           RESULTS_DIR="$(Build.SourcesDirectory)/test-results-qa"
+          INITIAL_JSON="$RESULTS_DIR/test-run-initial.json"
+          FINAL_JSON="$RESULTS_DIR/test-run-final.json"
           mkdir -p "$RESULTS_DIR"
+
           sf apex run test \
             --test-level RunLocalTests \
             --target-org "$(SFDX_AUTH_QA_USERNAME)" \
-            --result-format human \
+            --result-format json \
             --code-coverage \
             --output-dir "$RESULTS_DIR" \
-            --wait 120
-        displayName: "Run All Tests in QA Org (RunLocalTests)"
+            --wait 120 > "$INITIAL_JSON"
+          TEST_EXIT=$?
+          echo "##vso[task.setvariable variable=TEST_EXIT_QA]$TEST_EXIT"
+
+          if jq empty "$INITIAL_JSON" > /dev/null 2>&1; then
+            TEST_RUN_ID=$(jq -r '.result.testRunId // .result.testRunID // .result.summary.testRunId // .result.summary.testRunID // empty' "$INITIAL_JSON")
+            if [[ -n "$TEST_RUN_ID" ]]; then
+              echo "##vso[task.setvariable variable=TEST_RUN_ID_QA]$TEST_RUN_ID"
+              sf apex get test \
+                --test-run-id "$TEST_RUN_ID" \
+                --target-org "$(SFDX_AUTH_QA_USERNAME)" \
+                --result-format json \
+                --code-coverage > "$FINAL_JSON"
+              GET_EXIT=$?
+              if [[ $GET_EXIT -ne 0 ]] || ! jq empty "$FINAL_JSON" > /dev/null 2>&1; then
+                cp "$INITIAL_JSON" "$FINAL_JSON"
+              fi
+            else
+              cp "$INITIAL_JSON" "$FINAL_JSON"
+            fi
+          else
+            printf '{"status":%s,"message":"Salesforce CLI returned invalid JSON during QA test execution"}\n' "$TEST_EXIT" > "$FINAL_JSON"
+          fi
+
+          # Intentionally continue so reports/artifacts are generated even when tests fail.
+          exit 0
+        displayName: "Run QA Tests and Capture Failures"
 
       - script: |
           IST_TIME=$(TZ='Asia/Kolkata' date +'%d-%m-%Y %H:%M:%S IST')
@@ -99,25 +125,26 @@ jobs:
           echo "##vso[task.setvariable variable=IST_TIME_QA]$IST_TIME"
           echo "##vso[task.setvariable variable=IST_TS_QA]$IST_TS"
         displayName: "Set Timestamp - QA"
+        condition: always()
 
       - bash: |
-          # ISS-1264: Propagate exit code from coverage script
           set +e
           python3 "$(Build.SourcesDirectory)/scripts/org_coverage_report.py" \
-            --username   "$(SFDX_AUTH_QA_USERNAME)" \
-            --env        "QA" \
-            --timestamp  "$(IST_TS_QA)" \
-            --output-dir "$(Build.SourcesDirectory)"
-          COVERAGE_EXIT=$?
-          echo "##vso[task.setvariable variable=COVERAGE_EXIT_QA]$COVERAGE_EXIT"
+            --username "$(SFDX_AUTH_QA_USERNAME)" \
+            --env "QA" \
+            --timestamp "$(IST_TS_QA)" \
+            --output-dir "$(Build.SourcesDirectory)" \
+            --test-results "$(Build.SourcesDirectory)/test-results-qa/test-run-final.json"
+          REPORT_EXIT=$?
+          echo "##vso[task.setvariable variable=COVERAGE_EXIT_QA]$REPORT_EXIT"
+
           XLSX="$(Build.SourcesDirectory)/coverage-report-QA_$(IST_TS_QA).xlsx"
           MD="$(Build.SourcesDirectory)/coverage-report-qa.md"
           [[ -f "$XLSX" ]] && echo "##vso[task.setvariable variable=XLSX_EXISTS_QA]true" || echo "##vso[task.setvariable variable=XLSX_EXISTS_QA]false"
-          [[ -f "$MD"   ]] && echo "##vso[task.setvariable variable=MD_EXISTS_QA]true"   || echo "##vso[task.setvariable variable=MD_EXISTS_QA]false"
-          echo "--- Output files ---"
-          ls -lh "$(Build.SourcesDirectory)/coverage-report-"* 2>/dev/null || echo "No coverage report files found"
-          exit $COVERAGE_EXIT
+          [[ -f "$MD" ]] && echo "##vso[task.setvariable variable=MD_EXISTS_QA]true" || echo "##vso[task.setvariable variable=MD_EXISTS_QA]false"
+          exit 0
         displayName: "Run Coverage Report - QA"
+        condition: always()
         env:
           REPORT_TIME: $(IST_TIME_QA)
 
@@ -126,7 +153,7 @@ jobs:
           if [[ -f "$MD" ]]; then
             echo "##vso[task.uploadsummary]$MD"
           else
-            echo "WARNING: Markdown file not found at $MD - skipping summary upload"
+            echo "WARNING: Markdown file not found: $MD"
           fi
         displayName: "Publish Markdown Summary - QA"
         condition: always()
@@ -136,33 +163,30 @@ jobs:
         condition: and(always(), eq(variables['XLSX_EXISTS_QA'], 'true'))
         inputs:
           targetPath: "$(Build.SourcesDirectory)/coverage-report-QA_$(IST_TS_QA).xlsx"
-          artifact:   "apex-coverage-report-QA_$(IST_TS_QA)"
+          artifact: "apex-coverage-report-QA_$(IST_TS_QA)"
 
-      - script: |
-          echo "=============================================="
-          echo "  QA CLASSES BELOW 85% COVERAGE THRESHOLD"
-          echo "=============================================="
-          if [[ -f /tmp/coverage_raw_qa.txt ]]; then
-            grep "FAIL" /tmp/coverage_raw_qa.txt || echo "None found."
-          else
-            echo "WARNING: coverage_raw_qa.txt not found - coverage report may have failed"
-          fi
-          if [[ "$(COVERAGE_EXIT_QA)" == "1" ]]; then
-            echo "COVERAGE REPORT QA: One or more classes below 85%."
-            exit 1
-          elif [[ "$(COVERAGE_EXIT_QA)" == "2" ]]; then
-            echo "COVERAGE REPORT QA: Script error - check Run Coverage Report step logs."
+      - bash: |
+          echo "QA Salesforce test exit: $(TEST_EXIT_QA)"
+          echo "QA report exit: $(COVERAGE_EXIT_QA)"
+          [[ -f /tmp/coverage_raw_qa.txt ]] && grep "FAIL" /tmp/coverage_raw_qa.txt || true
+
+          if [[ "$(COVERAGE_EXIT_QA)" == "2" ]]; then
+            echo "ERROR: QA coverage/test report generation failed."
             exit 1
           fi
-          echo "COVERAGE REPORT QA: All classes meet 85% threshold."
-        displayName: "Enforce Threshold - QA"
+          if [[ "$(TEST_EXIT_QA)" != "0" ]] || [[ "$(COVERAGE_EXIT_QA)" == "1" ]]; then
+            echo "ERROR: QA has failed Apex tests and/or classes below 85% coverage."
+            exit 1
+          fi
+          echo "QA: All Apex tests passed and all classes meet 85% coverage."
+        displayName: "Enforce Tests and Coverage - QA"
+        condition: always()
 
       - script: echo "JWT key cleanup handled automatically by Azure DevOps secure file agent"
         displayName: "JWT Key Cleanup - QA"
         condition: always()
 
-
-# ── JOB 2: UAT branch -> UAT org ───────────────────────────────────────────
+  # JOB 2: UAT branch -> UAT org
   - job: Coverage_UAT
     displayName: "UAT Branch - Run Tests & Coverage Report"
     timeoutInMinutes: 180
@@ -178,7 +202,6 @@ jobs:
           version: "22.x"
 
       - script: |
-          # ISS-1263: Pin SF CLI version
           npm install -g @salesforce/cli@latest
           sf version
         displayName: "Install Salesforce CLI"
@@ -216,25 +239,53 @@ jobs:
           if jq -e '.result.records' /tmp/uat_test_classes.json > /dev/null 2>&1; then
             jq -r '[.result.records[].Name] | join(" ")' /tmp/uat_test_classes.json \
               > "$(Build.SourcesDirectory)/TestClass.txt"
-            echo "TestClass.txt updated: $(wc -w < $(Build.SourcesDirectory)/TestClass.txt) test classes"
+            echo "TestClass.txt updated: $(wc -w < "$(Build.SourcesDirectory)/TestClass.txt") test classes"
           else
-            echo "WARNING: Could not parse test class list - jq error:"
+            echo "WARNING: Could not parse test class list"
             cat /tmp/uat_test_classes.json
           fi
         displayName: "Refresh TestClass.txt from UAT Org"
 
-      - script: |
-          # ISS-1264: Propagate exit code - do not swallow test failures
+      - bash: |
+          set +e
           RESULTS_DIR="$(Build.SourcesDirectory)/test-results-uat"
+          INITIAL_JSON="$RESULTS_DIR/test-run-initial.json"
+          FINAL_JSON="$RESULTS_DIR/test-run-final.json"
           mkdir -p "$RESULTS_DIR"
+
           sf apex run test \
             --test-level RunLocalTests \
             --target-org "$(SFDX_AUTH_UAT_USERNAME)" \
-            --result-format human \
+            --result-format json \
             --code-coverage \
             --output-dir "$RESULTS_DIR" \
-            --wait 120
-        displayName: "Run All Tests in UAT Org (RunLocalTests)"
+            --wait 120 > "$INITIAL_JSON"
+          TEST_EXIT=$?
+          echo "##vso[task.setvariable variable=TEST_EXIT_UAT]$TEST_EXIT"
+
+          if jq empty "$INITIAL_JSON" > /dev/null 2>&1; then
+            TEST_RUN_ID=$(jq -r '.result.testRunId // .result.testRunID // .result.summary.testRunId // .result.summary.testRunID // empty' "$INITIAL_JSON")
+            if [[ -n "$TEST_RUN_ID" ]]; then
+              echo "##vso[task.setvariable variable=TEST_RUN_ID_UAT]$TEST_RUN_ID"
+              sf apex get test \
+                --test-run-id "$TEST_RUN_ID" \
+                --target-org "$(SFDX_AUTH_UAT_USERNAME)" \
+                --result-format json \
+                --code-coverage > "$FINAL_JSON"
+              GET_EXIT=$?
+              if [[ $GET_EXIT -ne 0 ]] || ! jq empty "$FINAL_JSON" > /dev/null 2>&1; then
+                cp "$INITIAL_JSON" "$FINAL_JSON"
+              fi
+            else
+              cp "$INITIAL_JSON" "$FINAL_JSON"
+            fi
+          else
+            printf '{"status":%s,"message":"Salesforce CLI returned invalid JSON during UAT test execution"}\n' "$TEST_EXIT" > "$FINAL_JSON"
+          fi
+
+          # Intentionally continue so reports/artifacts are generated even when tests fail.
+          exit 0
+        displayName: "Run UAT Tests and Capture Failures"
 
       - script: |
           IST_TIME=$(TZ='Asia/Kolkata' date +'%d-%m-%Y %H:%M:%S IST')
@@ -242,25 +293,26 @@ jobs:
           echo "##vso[task.setvariable variable=IST_TIME_UAT]$IST_TIME"
           echo "##vso[task.setvariable variable=IST_TS_UAT]$IST_TS"
         displayName: "Set Timestamp - UAT"
+        condition: always()
 
       - bash: |
-          # ISS-1264: Propagate exit code from coverage script
           set +e
           python3 "$(Build.SourcesDirectory)/scripts/org_coverage_report.py" \
-            --username   "$(SFDX_AUTH_UAT_USERNAME)" \
-            --env        "UAT" \
-            --timestamp  "$(IST_TS_UAT)" \
-            --output-dir "$(Build.SourcesDirectory)"
-          COVERAGE_EXIT=$?
-          echo "##vso[task.setvariable variable=COVERAGE_EXIT_UAT]$COVERAGE_EXIT"
+            --username "$(SFDX_AUTH_UAT_USERNAME)" \
+            --env "UAT" \
+            --timestamp "$(IST_TS_UAT)" \
+            --output-dir "$(Build.SourcesDirectory)" \
+            --test-results "$(Build.SourcesDirectory)/test-results-uat/test-run-final.json"
+          REPORT_EXIT=$?
+          echo "##vso[task.setvariable variable=COVERAGE_EXIT_UAT]$REPORT_EXIT"
+
           XLSX="$(Build.SourcesDirectory)/coverage-report-UAT_$(IST_TS_UAT).xlsx"
           MD="$(Build.SourcesDirectory)/coverage-report-uat.md"
           [[ -f "$XLSX" ]] && echo "##vso[task.setvariable variable=XLSX_EXISTS_UAT]true" || echo "##vso[task.setvariable variable=XLSX_EXISTS_UAT]false"
-          [[ -f "$MD"   ]] && echo "##vso[task.setvariable variable=MD_EXISTS_UAT]true"   || echo "##vso[task.setvariable variable=MD_EXISTS_UAT]false"
-          echo "--- Output files ---"
-          ls -lh "$(Build.SourcesDirectory)/coverage-report-"* 2>/dev/null || echo "No coverage report files found"
-          exit $COVERAGE_EXIT
+          [[ -f "$MD" ]] && echo "##vso[task.setvariable variable=MD_EXISTS_UAT]true" || echo "##vso[task.setvariable variable=MD_EXISTS_UAT]false"
+          exit 0
         displayName: "Run Coverage Report - UAT"
+        condition: always()
         env:
           REPORT_TIME: $(IST_TIME_UAT)
 
@@ -269,7 +321,7 @@ jobs:
           if [[ -f "$MD" ]]; then
             echo "##vso[task.uploadsummary]$MD"
           else
-            echo "WARNING: Markdown file not found at $MD - skipping summary upload"
+            echo "WARNING: Markdown file not found: $MD"
           fi
         displayName: "Publish Markdown Summary - UAT"
         condition: always()
@@ -279,26 +331,24 @@ jobs:
         condition: and(always(), eq(variables['XLSX_EXISTS_UAT'], 'true'))
         inputs:
           targetPath: "$(Build.SourcesDirectory)/coverage-report-UAT_$(IST_TS_UAT).xlsx"
-          artifact:   "apex-coverage-report-UAT_$(IST_TS_UAT)"
+          artifact: "apex-coverage-report-UAT_$(IST_TS_UAT)"
 
-      - script: |
-          echo "=============================================="
-          echo "  UAT CLASSES BELOW 85% COVERAGE THRESHOLD"
-          echo "=============================================="
-          if [[ -f /tmp/coverage_raw_uat.txt ]]; then
-            grep "FAIL" /tmp/coverage_raw_uat.txt || echo "None found."
-          else
-            echo "WARNING: coverage_raw_uat.txt not found - coverage report may have failed"
-          fi
-          if [[ "$(COVERAGE_EXIT_UAT)" == "1" ]]; then
-            echo "COVERAGE REPORT UAT: One or more classes below 85%."
-            exit 1
-          elif [[ "$(COVERAGE_EXIT_UAT)" == "2" ]]; then
-            echo "COVERAGE REPORT UAT: Script error - check Run Coverage Report step logs."
+      - bash: |
+          echo "UAT Salesforce test exit: $(TEST_EXIT_UAT)"
+          echo "UAT report exit: $(COVERAGE_EXIT_UAT)"
+          [[ -f /tmp/coverage_raw_uat.txt ]] && grep "FAIL" /tmp/coverage_raw_uat.txt || true
+
+          if [[ "$(COVERAGE_EXIT_UAT)" == "2" ]]; then
+            echo "ERROR: UAT coverage/test report generation failed."
             exit 1
           fi
-          echo "COVERAGE REPORT UAT: All classes meet 85% threshold."
-        displayName: "Enforce Threshold - UAT"
+          if [[ "$(TEST_EXIT_UAT)" != "0" ]] || [[ "$(COVERAGE_EXIT_UAT)" == "1" ]]; then
+            echo "ERROR: UAT has failed Apex tests and/or classes below 85% coverage."
+            exit 1
+          fi
+          echo "UAT: All Apex tests passed and all classes meet 85% coverage."
+        displayName: "Enforce Tests and Coverage - UAT"
+        condition: always()
 
       - script: echo "JWT key cleanup handled automatically by Azure DevOps secure file agent"
         displayName: "JWT Key Cleanup - UAT"

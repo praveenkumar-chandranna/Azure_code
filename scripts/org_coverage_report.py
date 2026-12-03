@@ -1,446 +1,732 @@
+#!/usr/bin/env python3
 """
 org_coverage_report.py
-Queries ApexCodeCoverageAggregate + ApexTestResult from a Salesforce org via
-Tooling API, enforces 85% threshold, generates Excel report + markdown summary.
+
+Reads the exact Salesforce CLI Apex test-run JSON when supplied, queries fresh
+ApexCodeCoverageAggregate/ApexCodeCoverage data through the Tooling API, and
+generates an Excel report plus an Azure DevOps Markdown summary.
 
 Exit codes:
-  0 - all classes meet threshold
-  1 - one or more classes below threshold
-  2 - data / query error
+  0 - all tests passed and all classes meet the coverage threshold
+  1 - one or more tests failed or one or more classes are below threshold
+  2 - input, query, or report-generation error
 """
 
-import json, sys, os, subprocess, argparse, shutil, re, html, logging
+import argparse
+import html
+import json
+import logging
+import os
+import re
+import shutil
+import subprocess
+import sys
 from pathlib import Path
+
 from openpyxl import Workbook
-from openpyxl.styles import PatternFill, Font, Alignment, Border, Side
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 
-THRESHOLD  = 85
+THRESHOLD = 85
 CHUNK_SIZE = 100
+_SAFE_ARG = re.compile(r"^[A-Za-z0-9_.-]+$")
 
-# Allowed characters for env/timestamp args to prevent path traversal
-_SAFE_ARG = re.compile(r'^[A-Za-z0-9_\-\.]+$')
+GREEN_FILL = PatternFill("solid", fgColor="C6EFCE")
+RED_FILL = PatternFill("solid", fgColor="FFC7CE")
+ORANGE_FILL = PatternFill("solid", fgColor="FFEB9C")
+HEADER_FILL = PatternFill("solid", fgColor="1F4E79")
+SUMMARY_FILL = PatternFill("solid", fgColor="2E75B6")
+WHITE_FONT = Font(bold=True, color="FFFFFF")
+BOLD_FONT = Font(bold=True)
+CENTER = Alignment(horizontal="center", vertical="center", wrap_text=True)
+LEFT = Alignment(horizontal="left", vertical="center", wrap_text=True)
+_THIN = Side(style="thin", color="BFBFBF")
+BORDER = Border(left=_THIN, right=_THIN, top=_THIN, bottom=_THIN)
+
+
+class QueryError(Exception):
+    """Raised when Salesforce CLI data cannot be queried or parsed."""
 
 
 def _safe_arg(value, name):
-    """Reject CLI arg values containing path traversal or shell-unsafe characters."""
-    if not _SAFE_ARG.match(str(value)):
-        logging.error("Invalid value for --%s: %r", name, value)
-        sys.exit(2)
-    return value
+    if not _SAFE_ARG.fullmatch(str(value)):
+        raise ValueError(f"Invalid value for --{name}: {value!r}")
+    return str(value)
 
 
 def _safe_output_dir(path):
-    """Resolve output_dir and ensure it is an existing absolute directory."""
     resolved = Path(path).resolve()
     if not resolved.is_dir():
-        logging.error("--output-dir does not exist or is not a directory: %s", resolved)
-        sys.exit(2)
-    return str(resolved)
+        raise ValueError(
+            f"--output-dir does not exist or is not a directory: {resolved}"
+        )
+    return resolved
 
 
-# ── Styles ────────────────────────────────────────────────────────────────────
-GREEN_FILL   = PatternFill("solid", fgColor="C6EFCE")
-RED_FILL     = PatternFill("solid", fgColor="FFC7CE")
-ORANGE_FILL  = PatternFill("solid", fgColor="FFEB9C")
-HEADER_FILL  = PatternFill("solid", fgColor="1F4E79")
-SUMMARY_FILL = PatternFill("solid", fgColor="2E75B6")
-WHITE_FONT   = Font(bold=True, color="FFFFFF")
-BOLD_FONT    = Font(bold=True)
-CENTER       = Alignment(horizontal="center", vertical="center", wrap_text=True)
-LEFT         = Alignment(horizontal="left",   vertical="center", wrap_text=True)
-_thin        = Side(style="thin", color="BFBFBF")
-BORDER       = Border(left=_thin, right=_thin, top=_thin, bottom=_thin)
+def _safe_input_file(path):
+    resolved = Path(path).resolve()
+    if not resolved.is_file():
+        raise ValueError(f"--test-results file was not found: {resolved}")
+    return resolved
 
 
-# ── Query helpers ─────────────────────────────────────────────────────────────
-class QueryError(Exception):
-    pass
+def _soql_escape(value):
+    return str(value).replace("\\", "\\\\").replace("'", "\\'")
 
 
 def run_tooling_query(query, username, fatal=True):
     sf_path = shutil.which("sf") or "sf"
     result = subprocess.run(
-        [sf_path, "data", "query", "--query", query,
-         "--target-org", username, "--use-tooling-api", "--json"],
-        capture_output=True, text=True
+        [
+            sf_path,
+            "data",
+            "query",
+            "--query",
+            query,
+            "--target-org",
+            username,
+            "--use-tooling-api",
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
     )
+
     try:
         data = json.loads(result.stdout)
-    except json.JSONDecodeError:
-        msg = f"Could not parse CLI output:\n{result.stdout}\n{result.stderr}"
+    except json.JSONDecodeError as exc:
+        message = (
+            "Could not parse Salesforce CLI output.\n"
+            f"STDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}"
+        )
         if fatal:
-            print(f"ERROR: {msg}")
-            sys.exit(2)
-        raise QueryError(msg)
-    if data.get("status") != 0:
-        msg = data.get('message', result.stderr)
+            raise QueryError(message) from exc
+        logging.warning(message)
+        return []
+
+    if result.returncode != 0 or data.get("status") != 0:
+        message = data.get("message") or result.stderr or "Unknown Salesforce CLI error"
         if fatal:
-            print(f"ERROR: SOQL query failed: {msg}")
-            sys.exit(2)
-        raise QueryError(msg)
-    return data.get("result", {}).get("records", [])
+            raise QueryError(f"SOQL query failed: {message}")
+        logging.warning("SOQL query failed: %s", message)
+        return []
+
+    return data.get("result", {}).get("records", []) or []
 
 
 def fetch_all_coverage(username):
-    """Fetch ALL ApexCodeCoverageAggregate records in chunks."""
-    print(f"Querying ApexCodeCoverageAggregate from org: {username}")
-    name_records = run_tooling_query(
-        "SELECT ApexClassOrTrigger.Name FROM ApexCodeCoverageAggregate "
+    """Fetch fresh aggregate coverage for every class/trigger with a record."""
+    logging.info("Querying ApexCodeCoverageAggregate from org: %s", username)
+    records = run_tooling_query(
+        "SELECT ApexClassOrTrigger.Name, NumLinesCovered, NumLinesUncovered "
+        "FROM ApexCodeCoverageAggregate "
         "ORDER BY ApexClassOrTrigger.Name",
-        username
+        username,
     )
-    all_names = [
-        r.get("ApexClassOrTrigger", {}).get("Name", "")
-        for r in name_records
-        if r.get("ApexClassOrTrigger", {}).get("Name")
-    ]
-    print(f"Found {len(all_names)} classes with coverage records")
-    if not all_names:
-        print("ERROR: No coverage records found. Ensure tests have been run.")
-        sys.exit(2)
 
     coverage_map = {}
-    for i in range(0, len(all_names), CHUNK_SIZE):
-        chunk    = all_names[i:i + CHUNK_SIZE]
-        names_in = ", ".join(f"'{n}'" for n in chunk)
-        records  = run_tooling_query(
-            f"SELECT ApexClassOrTrigger.Name, NumLinesCovered, NumLinesUncovered "
-            f"FROM ApexCodeCoverageAggregate "
-            f"WHERE ApexClassOrTrigger.Name IN ({names_in})",
-            username
+    for record in records:
+        name = (record.get("ApexClassOrTrigger") or {}).get("Name", "")
+        if name:
+            coverage_map[name] = (
+                int(record.get("NumLinesCovered") or 0),
+                int(record.get("NumLinesUncovered") or 0),
+            )
+
+    if not coverage_map:
+        raise QueryError(
+            "No ApexCodeCoverageAggregate records were found. Ensure tests completed "
+            "and the authenticated user can query the Tooling API."
         )
-        for r in records:
-            name = r.get("ApexClassOrTrigger", {}).get("Name", "")
-            if name:
-                coverage_map[name] = (
-                    int(r.get("NumLinesCovered",   0)),
-                    int(r.get("NumLinesUncovered", 0))
-                )
-        print(f"  Fetched chunk {i // CHUNK_SIZE + 1}: {len(records)} records")
+
+    logging.info("Found %d classes/triggers with coverage records", len(coverage_map))
     return coverage_map
 
 
 def fetch_uncovered_lines(username, class_names):
-    """
-    Query ApexCodeCoverage for uncovered line numbers per class.
-    Returns dict: { class_name: [line, line, ...] }
-    Only fetches for classes that are below threshold to keep query count low.
-    """
-    print(f"\nFetching uncovered line numbers for {len(class_names)} failing classes...")
+    """Return uncovered source lines for classes below the threshold."""
     uncovered_map = {}
-    for i in range(0, len(class_names), CHUNK_SIZE):
-        chunk    = class_names[i:i + CHUNK_SIZE]
-        names_in = ", ".join(f"'{n}'" for n in chunk)
-        records  = run_tooling_query(
-            f"SELECT ApexClassOrTrigger.Name, Coverage "
-            f"FROM ApexCodeCoverage "
+    if not class_names:
+        return uncovered_map
+
+    logging.info("Fetching uncovered lines for %d classes", len(class_names))
+    for start in range(0, len(class_names), CHUNK_SIZE):
+        chunk = class_names[start : start + CHUNK_SIZE]
+        names_in = ", ".join(f"'{_soql_escape(name)}'" for name in chunk)
+        records = run_tooling_query(
+            "SELECT ApexClassOrTrigger.Name, Coverage "
+            "FROM ApexCodeCoverage "
             f"WHERE ApexClassOrTrigger.Name IN ({names_in})",
-            username
+            username,
         )
-        for r in records:
-            name     = r.get("ApexClassOrTrigger", {}).get("Name", "")
-            coverage = r.get("Coverage", {}) or {}
-            lines    = coverage.get("uncoveredLines", [])
+
+        for record in records:
+            name = (record.get("ApexClassOrTrigger") or {}).get("Name", "")
+            coverage = record.get("Coverage") or {}
+            lines = coverage.get("uncoveredLines") or []
             if name and lines:
-                # merge lines if multiple test classes cover same production class
-                existing = uncovered_map.get(name, set())
-                existing.update(int(l) for l in lines)
-                uncovered_map[name] = existing
-    # sort line numbers
-    return {k: sorted(v) for k, v in uncovered_map.items()}
+                uncovered_map.setdefault(name, set()).update(int(line) for line in lines)
+
+    return {name: sorted(lines) for name, lines in uncovered_map.items()}
 
 
-def fetch_failed_tests(username):
-    """
-    Query ApexTestResult for all FAIL outcomes from the most recent test run.
-    Returns list of dicts with keys: TestClass, Method, Message, StackTrace, LineNumber.
-    """
-    print("\nFetching failed test method details...")
-    all_records = []
+def _first_value(mapping, *keys, default=None):
+    if not isinstance(mapping, dict):
+        return default
+    for key in keys:
+        if key in mapping and mapping[key] is not None:
+            return mapping[key]
+    return default
+
+
+def _extract_test_records(payload):
+    if not isinstance(payload, dict):
+        return []
+
+    result = payload.get("result") if isinstance(payload.get("result"), dict) else payload
+    details = result.get("details") if isinstance(result.get("details"), dict) else {}
+
+    candidates = [
+        result.get("tests"),
+        result.get("testResults"),
+        result.get("records"),
+        details.get("tests"),
+        payload.get("tests"),
+        payload.get("testResults"),
+    ]
+    for candidate in candidates:
+        if isinstance(candidate, list):
+            return candidate
+    return []
+
+
+def _extract_test_run_id(payload):
+    if not isinstance(payload, dict):
+        return ""
+
+    result = payload.get("result") if isinstance(payload.get("result"), dict) else payload
+    summary = result.get("summary") if isinstance(result.get("summary"), dict) else {}
+    values = [
+        result.get("testRunId"),
+        result.get("testRunID"),
+        summary.get("testRunId"),
+        summary.get("testRunID"),
+        payload.get("testRunId"),
+        payload.get("testRunID"),
+    ]
+    for value in values:
+        if value:
+            return str(value).strip()
+    return ""
+
+
+def _extract_line_number(stack_trace):
+    match = re.search(r"\bline\s+(\d+)", str(stack_trace or ""), re.IGNORECASE)
+    return match.group(1) if match else ""
+
+
+def _normalize_test(record):
+    apex_class = _first_value(record, "ApexClass", "apexClass", default={})
+    if not isinstance(apex_class, dict):
+        apex_class = {}
+
+    class_name = _first_value(apex_class, "Name", "name", default="") or _first_value(
+        record,
+        "ApexClassName",
+        "apexClassName",
+        "FullName",
+        "fullName",
+        "ClassName",
+        "className",
+        default="Unknown",
+    )
+    method = _first_value(record, "MethodName", "methodName", "method", default="Unknown")
+    outcome = str(
+        _first_value(record, "Outcome", "outcome", "Status", "status", default="")
+    ).strip()
+    message = str(
+        _first_value(
+            record,
+            "Message",
+            "message",
+            "ErrorMessage",
+            "errorMessage",
+            default="",
+        )
+        or ""
+    ).strip()
+    stack = str(_first_value(record, "StackTrace", "stackTrace", default="") or "").strip()
+
+    return {
+        "TestClass": str(class_name).strip() or "Unknown",
+        "Method": str(method).strip() or "Unknown",
+        "Outcome": outcome or "Unknown",
+        "Message": message,
+        "StackTrace": stack,
+        "LineNumber": _extract_line_number(stack),
+    }
+
+
+def _is_failure(outcome):
+    return str(outcome).strip().lower().replace(" ", "") in {
+        "fail",
+        "failed",
+        "error",
+        "compilefail",
+        "exception",
+    }
+
+
+def load_test_results(path):
+    test_path = _safe_input_file(path)
+    try:
+        with test_path.open("r", encoding="utf-8") as handle:
+            payload = json.load(handle)
+    except (OSError, json.JSONDecodeError) as exc:
+        raise QueryError(f"Could not read test-results JSON {test_path}: {exc}") from exc
+
+    cli_status = payload.get("status")
+    cli_message = payload.get("message") or ""
+    test_run_id = _extract_test_run_id(payload)
+    records = _extract_test_records(payload)
+    normalized = [_normalize_test(record) for record in records]
+
+    logging.info(
+        "Loaded %d test method records from %s; run ID: %s",
+        len(normalized),
+        test_path,
+        test_run_id or "not present",
+    )
+    return normalized, test_run_id, cli_status, cli_message
+
+
+def fetch_tests_by_run_id(username, test_run_id):
+    """Query every ApexTestResult record belonging to one exact test run."""
+    if not test_run_id:
+        return []
+
+    safe_id = _soql_escape(test_run_id)
+    records = []
     offset = 0
     while True:
-        try:
-            batch = run_tooling_query(
-                "SELECT ApexClass.Name, ApexClassName, MethodName, Message, StackTrace "
-                "FROM ApexTestResult "
-                "WHERE Outcome = 'Fail' "
-                "ORDER BY ApexClassName, MethodName "
-                f"LIMIT 500 OFFSET {offset}",
-                username,
-                fatal=False
-            )
-        except QueryError as exc:
-            print(f"WARNING: Stopped paginating failed tests at offset {offset}: {exc}")
-            break
-        all_records.extend(batch)
+        batch = run_tooling_query(
+            "SELECT Id, AsyncApexJobId, ApexClass.Name, ApexClassName, "
+            "MethodName, Outcome, Message, StackTrace "
+            "FROM ApexTestResult "
+            f"WHERE AsyncApexJobId = '{safe_id}' "
+            "ORDER BY ApexClassName, MethodName "
+            f"LIMIT 500 OFFSET {offset}",
+            username,
+            fatal=False,
+        )
+        records.extend(batch)
         if len(batch) < 500:
             break
         offset += 500
-    results = []
-    for r in all_records:
-        class_name   = (r.get("ApexClass") or {}).get("Name") or r.get("ApexClassName") or "Unknown"
-        method       = r.get("MethodName", "")
-        message      = r.get("Message",    "") or ""
-        stack        = r.get("StackTrace", "") or ""
-        line_num = ""
-        for part in stack.split("\n"):
-            if "line " in part:
-                try:
-                    line_num = part.strip().split("line ")[1].split(",")[0].strip()
-                    break
-                except (IndexError, AttributeError) as exc:
-                    logging.debug("Could not parse line number from stack trace part %r: %s", part, exc)
-        results.append({
-            "TestClass":   class_name,
-            "Method":      method,
-            "Message":     message.strip(),
-            "StackTrace":  stack.strip(),
-            "LineNumber":  line_num,
-        })
-    print(f"  Found {len(results)} failed test method(s)")
-    return results
+
+    return [_normalize_test(record) for record in records]
 
 
-# ── Coverage table ────────────────────────────────────────────────────────────
+def obtain_current_test_results(username, test_results_path):
+    """Use exact-run JSON first; query the same run ID if JSON lacks details."""
+    methods, run_id, cli_status, cli_message = load_test_results(test_results_path)
+
+    if not methods and run_id:
+        logging.info("JSON has no method details; querying ApexTestResult for run %s", run_id)
+        methods = fetch_tests_by_run_id(username, run_id)
+
+    failures = [method for method in methods if _is_failure(method["Outcome"])]
+    failures.sort(key=lambda item: (item["TestClass"].lower(), item["Method"].lower()))
+
+    # If the CLI failed and supplied no test records, do not silently report success.
+    retrieval_error = ""
+    if cli_status not in (None, 0) and not methods:
+        retrieval_error = cli_message or f"Salesforce test command returned status {cli_status}"
+
+    logging.info(
+        "Current test run: %d methods, %d failures",
+        len(methods),
+        len(failures),
+    )
+    return methods, failures, run_id, retrieval_error
+
+
 def build_rows(coverage_map):
     pass_rows, fail_rows = [], []
-    print(f"\n{'Class':<60} {'Covered':>8} {'Total':>8} {'Coverage':>10}")
-    print("-" * 92)
     for name, (covered, uncovered) in sorted(coverage_map.items()):
         total = covered + uncovered
         if total == 0:
-            print(f"{name:<60} {'N/A':>8} {'N/A':>8} {'NO DATA':>10}  FAIL")
             fail_rows.append((name, "N/A", "N/A", 0.0, "FAIL"))
-        else:
-            pct    = (covered / total) * 100
-            status = "PASS" if pct >= THRESHOLD else "FAIL"
-            print(f"{name:<60} {covered:>8} {total:>8} {pct:>9.1f}%  {status}")
-            row = (name, covered, total, pct, status)
-            (pass_rows if status == "PASS" else fail_rows).append(row)
-    print("-" * 92)
-    fail_rows.sort(key=lambda x: x[3])
+            continue
+
+        percentage = covered / total * 100
+        status = "PASS" if percentage >= THRESHOLD else "FAIL"
+        row = (name, covered, total, percentage, status)
+        (pass_rows if status == "PASS" else fail_rows).append(row)
+
+    fail_rows.sort(key=lambda item: item[3])
     return pass_rows, fail_rows
 
 
-# ── Excel report ──────────────────────────────────────────────────────────────
-def generate_excel(pass_rows, fail_rows, env, report_time,
-                   output_dir, timestamp, uncovered_map, failed_tests):
+def _style_header(ws, headers, widths):
+    for column, (header, width) in enumerate(zip(headers, widths), start=1):
+        cell = ws.cell(1, column, header)
+        cell.fill = HEADER_FILL
+        cell.font = WHITE_FONT
+        cell.alignment = CENTER
+        cell.border = BORDER
+        ws.column_dimensions[get_column_letter(column)].width = width
+    ws.freeze_panes = "A2"
+    ws.auto_filter.ref = f"A1:{get_column_letter(len(headers))}1"
+
+
+def generate_excel(
+    pass_rows,
+    fail_rows,
+    env,
+    report_time,
+    output_dir,
+    timestamp,
+    uncovered_map,
+    test_methods,
+    failed_tests,
+    test_run_id,
+    retrieval_error,
+):
     all_rows = fail_rows + pass_rows
-    # output_dir already resolved + validated in main(); join with safe filename only
-    xlsx_path = Path(output_dir) / f"coverage-report-{env}_{timestamp}.xlsx"
-    wb = Workbook()
+    xlsx_path = output_dir / f"coverage-report-{env}_{timestamp}.xlsx"
+    workbook = Workbook()
 
-    # ── Sheet 1: Summary ──────────────────────────────────────────────────────
-    ws = wb.active
-    ws.title = "Summary"
-    ws.column_dimensions["A"].width = 30
-    ws.column_dimensions["B"].width = 20
-    no_data_count = sum(1 for r in fail_rows if r[1] == "N/A")
-    for row_num, (label, value) in enumerate([
-        ("Org / Environment",  env),
-        ("Report Generated",   report_time),
+    summary = workbook.active
+    summary.title = "Summary"
+    summary.column_dimensions["A"].width = 32
+    summary.column_dimensions["B"].width = 70
+    no_data_count = sum(1 for row in fail_rows if row[1] == "N/A")
+    summary_values = [
+        ("Org / Environment", env),
+        ("Report Generated", report_time),
         ("Coverage Threshold", f"{THRESHOLD}%"),
-        ("Total Classes",      len(all_rows)),
-        ("Passing Classes",    len(pass_rows)),
-        ("Failing Classes",    len(fail_rows)),
-        ("No Data Classes",    no_data_count),
+        ("Test Run ID", test_run_id or "Unavailable"),
+        ("Total Test Methods", len(test_methods)),
         ("Failed Test Methods", len(failed_tests)),
-    ], start=1):
-        c1 = ws.cell(row_num, 1, label)
-        c2 = ws.cell(row_num, 2, value)
-        c1.fill = SUMMARY_FILL; c1.font = WHITE_FONT; c1.border = BORDER; c1.alignment = LEFT
-        c2.border = BORDER; c2.alignment = LEFT
-        if label == "Passing Classes":     c2.fill = GREEN_FILL;  c2.font = BOLD_FONT
-        elif label == "Failing Classes":   c2.fill = RED_FILL;    c2.font = BOLD_FONT
-        elif label == "Failed Test Methods" and failed_tests:
-                                           c2.fill = RED_FILL;    c2.font = BOLD_FONT
+        ("Test Result Retrieval Error", retrieval_error or "None"),
+        ("Total Classes", len(all_rows)),
+        ("Passing Classes", len(pass_rows)),
+        ("Failing Classes", len(fail_rows)),
+        ("No Data Classes", no_data_count),
+    ]
+    for row_number, (label, value) in enumerate(summary_values, start=1):
+        label_cell = summary.cell(row_number, 1, label)
+        value_cell = summary.cell(row_number, 2, value)
+        label_cell.fill = SUMMARY_FILL
+        label_cell.font = WHITE_FONT
+        label_cell.border = BORDER
+        label_cell.alignment = LEFT
+        value_cell.border = BORDER
+        value_cell.alignment = LEFT
+        if label in {"Passing Classes"}:
+            value_cell.fill = GREEN_FILL
+            value_cell.font = BOLD_FONT
+        elif label in {"Failing Classes", "Failed Test Methods"} and int(value or 0) > 0:
+            value_cell.fill = RED_FILL
+            value_cell.font = BOLD_FONT
+        elif label == "Test Result Retrieval Error" and retrieval_error:
+            value_cell.fill = ORANGE_FILL
+            value_cell.font = BOLD_FONT
 
-    # ── Sheet 2: Coverage Detail ──────────────────────────────────────────────
-    cov_headers    = ["#", "Class Name", "Covered Lines", "Total Lines", "Coverage %", "Status", "Uncovered Lines"]
-    cov_widths     = [5, 45, 14, 12, 12, 10, 60]
+    coverage_headers = [
+        "#",
+        "Class Name",
+        "Covered Lines",
+        "Total Lines",
+        "Coverage %",
+        "Status",
+        "Uncovered Lines",
+    ]
+    coverage_widths = [5, 45, 14, 12, 12, 10, 70]
 
-    def write_coverage_sheet(ws, rows):
-        for col, (h, w) in enumerate(zip(cov_headers, cov_widths), start=1):
-            cell = ws.cell(1, col, h)
-            cell.fill = HEADER_FILL; cell.font = WHITE_FONT
-            cell.alignment = CENTER; cell.border = BORDER
-            ws.column_dimensions[get_column_letter(col)].width = w
-        ws.row_dimensions[1].height = 20
-        for idx, (name, covered, total, pct, status) in enumerate(rows, start=1):
-            fill        = GREEN_FILL if status == "PASS" else (ORANGE_FILL if covered == "N/A" else RED_FILL)
-            pct_display = f"{pct:.1f}%" if covered != "N/A" else "NO DATA"
-            unc_lines   = uncovered_map.get(name, [])
-            unc_str     = ", ".join(str(l) for l in unc_lines) if unc_lines else ("N/A" if covered == "N/A" else "—")
-            for col, val in enumerate([idx, name, covered, total, pct_display, status, unc_str], start=1):
-                cell = ws.cell(idx + 1, col, val)
-                cell.fill = fill; cell.border = BORDER
-                cell.alignment = LEFT if col in (2, 7) else CENTER
-            ws.row_dimensions[idx + 1].height = 30
+    def write_coverage_sheet(worksheet, rows):
+        _style_header(worksheet, coverage_headers, coverage_widths)
+        for index, (name, covered, total, percentage, status) in enumerate(rows, start=1):
+            fill = GREEN_FILL if status == "PASS" else (ORANGE_FILL if covered == "N/A" else RED_FILL)
+            percentage_display = f"{percentage:.1f}%" if covered != "N/A" else "NO DATA"
+            uncovered_lines = uncovered_map.get(name, [])
+            uncovered_display = (
+                ", ".join(str(line) for line in uncovered_lines)
+                if uncovered_lines
+                else ("N/A" if covered == "N/A" else "-" )
+            )
+            values = [
+                index,
+                name,
+                covered,
+                total,
+                percentage_display,
+                status,
+                uncovered_display,
+            ]
+            for column, value in enumerate(values, start=1):
+                cell = worksheet.cell(index + 1, column, value)
+                cell.fill = fill
+                cell.border = BORDER
+                cell.alignment = LEFT if column in (2, 7) else CENTER
+            worksheet.row_dimensions[index + 1].height = 30
 
-    write_coverage_sheet(wb.create_sheet("Coverage Detail"), all_rows)
-
-    ws_fail = wb.create_sheet("Below Threshold")
+    write_coverage_sheet(workbook.create_sheet("Coverage Detail"), all_rows)
+    below_threshold = workbook.create_sheet("Below Threshold")
     if fail_rows:
-        write_coverage_sheet(ws_fail, fail_rows)
+        write_coverage_sheet(below_threshold, fail_rows)
     else:
-        ws_fail.cell(2, 1, "All classes meet the coverage threshold").font = Font(bold=True, color="375623")
+        below_threshold.cell(1, 1, "All classes meet the coverage threshold")
+        below_threshold.cell(1, 1).font = Font(bold=True, color="375623")
 
-    # ── Sheet 3: Failed Tests ─────────────────────────────────────────────────
-    ws_ft = wb.create_sheet("Failed Tests")
-    ft_headers = ["#", "Test Class", "Method Name", "Line Number", "Error Message", "Stack Trace"]
-    ft_widths  = [5, 40, 40, 12, 60, 80]
-    for col, (h, w) in enumerate(zip(ft_headers, ft_widths), start=1):
-        cell = ws_ft.cell(1, col, h)
-        cell.fill = HEADER_FILL; cell.font = WHITE_FONT
-        cell.alignment = CENTER; cell.border = BORDER
-        ws_ft.column_dimensions[get_column_letter(col)].width = w
-    ws_ft.row_dimensions[1].height = 20
+    failed_sheet = workbook.create_sheet("Failed Tests")
+    failed_headers = [
+        "#",
+        "Test Class",
+        "Method Name",
+        "Outcome",
+        "Line Number",
+        "Error Message",
+        "Stack Trace",
+    ]
+    failed_widths = [5, 40, 40, 14, 12, 70, 90]
+    _style_header(failed_sheet, failed_headers, failed_widths)
     if failed_tests:
-        for idx, ft in enumerate(failed_tests, start=1):
-            fill = RED_FILL
-            for col, val in enumerate([
-                idx,
-                ft["TestClass"],
-                ft["Method"],
-                ft["LineNumber"],
-                ft["Message"],
-                ft["StackTrace"],
-            ], start=1):
-                cell = ws_ft.cell(idx + 1, col, val)
-                cell.fill = fill; cell.border = BORDER
-                cell.alignment = LEFT if col > 1 else CENTER
-            ws_ft.row_dimensions[idx + 1].height = 40
+        for index, failed_test in enumerate(failed_tests, start=1):
+            values = [
+                index,
+                failed_test["TestClass"],
+                failed_test["Method"],
+                failed_test["Outcome"],
+                failed_test["LineNumber"],
+                failed_test["Message"],
+                failed_test["StackTrace"],
+            ]
+            for column, value in enumerate(values, start=1):
+                cell = failed_sheet.cell(index + 1, column, value)
+                cell.fill = RED_FILL
+                cell.border = BORDER
+                cell.alignment = LEFT if column > 1 else CENTER
+            failed_sheet.row_dimensions[index + 1].height = 75
     else:
-        ws_ft.cell(2, 1, "No test failures found").font = Font(bold=True, color="375623")
+        failed_sheet.cell(2, 1, "No test failures found")
+        failed_sheet.cell(2, 1).font = Font(bold=True, color="375623")
 
-    wb.save(str(xlsx_path))
-    print(f"\nExcel saved: {xlsx_path}")
-    return str(xlsx_path)
+    workbook.save(xlsx_path)
+    logging.info("Excel saved: %s", xlsx_path)
+    return xlsx_path
 
 
 def write_raw_log(pass_rows, fail_rows, env):
-    # env already validated as alphanumeric in main()
     log_path = Path("/tmp") / f"coverage_raw_{env.lower()}.txt"
-    with open(str(log_path), "w") as f:
-        for name, covered, total, pct, status in fail_rows + pass_rows:
+    with log_path.open("w", encoding="utf-8") as handle:
+        for name, covered, total, percentage, status in fail_rows + pass_rows:
             if covered == "N/A":
-                f.write(f"{name}  N/A  N/A  NO DATA  FAIL\n")
+                handle.write(f"{name}  N/A  N/A  NO DATA  FAIL\n")
             else:
-                f.write(f"{name}  {covered}  {total}  {pct:.1f}%  {status}\n")
-    return str(log_path)
+                handle.write(
+                    f"{name}  {covered}  {total}  {percentage:.1f}%  {status}\n"
+                )
+    return log_path
 
 
-# ── Markdown summary ──────────────────────────────────────────────────────────
 def _md_escape(value):
-    """Escape value for safe inclusion in a markdown table cell."""
-    return html.escape(str(value)).replace("|", "&#124;").replace("\n", " ")
+    return (
+        html.escape(str(value or ""))
+        .replace("|", "&#124;")
+        .replace("\r", " ")
+        .replace("\n", "<br>")
+    )
 
 
-def generate_markdown(pass_rows, fail_rows, env, report_time,
-                      output_dir, uncovered_map, failed_tests):
-    # output_dir already resolved + validated; env already validated as alphanumeric
-    md_path = Path(output_dir) / f"coverage-report-{env.lower()}.md"
-    with open(str(md_path), "w", encoding="utf-8") as f:
-        f.write(f"## Apex Code Coverage Report - {_md_escape(env)}\n\n")
-        f.write(f"**Run Time:** {_md_escape(report_time)}  \n")
-        f.write(f"**Threshold:** {THRESHOLD}%  \n")
-        f.write(f"**Total Classes:** {len(pass_rows) + len(fail_rows)}  \n")
-        f.write(f"**Passing:** {len(pass_rows)}  \n")
-        f.write(f"**Failing:** {len(fail_rows)}  \n")
-        f.write(f"**Failed Test Methods:** {len(failed_tests)}  \n\n")
+def generate_markdown(
+    pass_rows,
+    fail_rows,
+    env,
+    report_time,
+    output_dir,
+    uncovered_map,
+    test_methods,
+    failed_tests,
+    test_run_id,
+    retrieval_error,
+):
+    md_path = output_dir / f"coverage-report-{env.lower()}.md"
+    with md_path.open("w", encoding="utf-8") as handle:
+        handle.write(f"## Apex Code Coverage Report - {_md_escape(env)}\n\n")
+        handle.write(f"**Run Time:** {_md_escape(report_time)}  \n")
+        handle.write(f"**Threshold:** {THRESHOLD}%  \n")
+        handle.write(f"**Test Run ID:** {_md_escape(test_run_id or 'Unavailable')}  \n")
+        handle.write(f"**Total Test Methods:** {len(test_methods)}  \n")
+        handle.write(f"**Failed Test Methods:** {len(failed_tests)}  \n")
+        handle.write(f"**Total Classes:** {len(pass_rows) + len(fail_rows)}  \n")
+        handle.write(f"**Passing Classes:** {len(pass_rows)}  \n")
+        handle.write(f"**Failing Classes:** {len(fail_rows)}  \n\n")
 
-        # Failed test methods
+        if retrieval_error:
+            handle.write(f"> Test result retrieval error: {_md_escape(retrieval_error)}\n\n")
+
         if failed_tests:
-            f.write("### Failed Test Methods\n\n")
-            f.write("| Test Class | Method | Line | Error |\n")
-            f.write("|---|---|---|---|\n")
-            for ft in failed_tests:
-                msg = _md_escape(ft["Message"])[:200]
-                f.write(f"| {_md_escape(ft['TestClass'])} | {_md_escape(ft['Method'])} | {_md_escape(ft['LineNumber'])} | {msg} |\n")
-            f.write("\n")
+            handle.write("### Failed Test Methods\n\n")
+            handle.write("| Test Class | Method | Outcome | Line | Error | Stack Trace |\n")
+            handle.write("|---|---|---|---|---|---|\n")
+            for failed_test in failed_tests:
+                message = _md_escape(failed_test["Message"])[:500]
+                stack = _md_escape(failed_test["StackTrace"])[:1500]
+                handle.write(
+                    f"| {_md_escape(failed_test['TestClass'])} "
+                    f"| {_md_escape(failed_test['Method'])} "
+                    f"| {_md_escape(failed_test['Outcome'])} "
+                    f"| {_md_escape(failed_test['LineNumber'] or 'Unknown')} "
+                    f"| {message or 'No error message returned'} "
+                    f"| {stack or 'No stack trace returned'} |\n"
+                )
+            handle.write("\n")
 
-        # Classes below threshold
         if fail_rows:
-            f.write(f"### Classes Below {THRESHOLD}%\n\n")
-            f.write("| Class | Covered | Total | Coverage | Uncovered Lines |\n")
-            f.write("|---|---|---|---|---|\n")
-            for name, covered, total, pct, _ in fail_rows:
-                cov_str = "N/A" if covered == "N/A" else str(covered)
-                tot_str = "N/A" if total   == "N/A" else str(total)
-                pct_str = "NO DATA" if covered == "N/A" else f"{pct:.1f}%"
-                unc     = uncovered_map.get(name, [])
-                unc_str = ", ".join(str(l) for l in unc[:20])
-                if len(unc) > 20:
-                    unc_str += f" ... (+{len(unc)-20} more)"
-                if not unc_str:
-                    unc_str = "N/A" if covered == "N/A" else "—"
-                f.write(f"| {_md_escape(name)} | {cov_str} | {tot_str} | {pct_str} | {unc_str} |\n")
-            f.write("\n")
+            handle.write(f"### Classes Below {THRESHOLD}%\n\n")
+            handle.write("| Class | Covered | Total | Coverage | Uncovered Lines |\n")
+            handle.write("|---|---|---|---|---|\n")
+            for name, covered, total, percentage, _ in fail_rows:
+                covered_text = "N/A" if covered == "N/A" else str(covered)
+                total_text = "N/A" if total == "N/A" else str(total)
+                percentage_text = "NO DATA" if covered == "N/A" else f"{percentage:.1f}%"
+                lines = uncovered_map.get(name, [])
+                lines_text = ", ".join(str(line) for line in lines[:20])
+                if len(lines) > 20:
+                    lines_text += f" ... (+{len(lines) - 20} more)"
+                if not lines_text:
+                    lines_text = "N/A" if covered == "N/A" else "-"
+                handle.write(
+                    f"| {_md_escape(name)} | {covered_text} | {total_text} "
+                    f"| {percentage_text} | {_md_escape(lines_text)} |\n"
+                )
+            handle.write("\n")
 
-        # Classes passing
         if pass_rows:
-            f.write(f"### Classes Meeting {THRESHOLD}%\n\n")
-            f.write("| Class | Covered | Total | Coverage |\n")
-            f.write("|---|---|---|---|\n")
-            for name, covered, total, pct, _ in pass_rows:
-                f.write(f"| {_md_escape(name)} | {covered} | {total} | {pct:.1f}% |\n")
-    return str(md_path)
+            handle.write(f"### Classes Meeting {THRESHOLD}%\n\n")
+            handle.write("| Class | Covered | Total | Coverage |\n")
+            handle.write("|---|---|---|---|\n")
+            for name, covered, total, percentage, _ in pass_rows:
+                handle.write(
+                    f"| {_md_escape(name)} | {covered} | {total} | {percentage:.1f}% |\n"
+                )
+
+    logging.info("Markdown saved: %s", md_path)
+    return md_path
 
 
-# ── Main ──────────────────────────────────────────────────────────────────────
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--username",   required=True)
-    parser.add_argument("--env",        required=True)
-    parser.add_argument("--timestamp",  required=True)
+    parser.add_argument("--username", required=True)
+    parser.add_argument("--env", required=True)
+    parser.add_argument("--timestamp", required=True)
     parser.add_argument("--output-dir", required=True, dest="output_dir")
+    parser.add_argument(
+        "--test-results",
+        required=True,
+        dest="test_results",
+        help="JSON produced by sf apex run test/get test --result-format json",
+    )
     args = parser.parse_args()
 
-    # Validate args used in file paths to prevent path traversal
-    _safe_arg(args.env,       "env")
-    _safe_arg(args.timestamp, "timestamp")
-    output_dir = _safe_output_dir(args.output_dir)
+    try:
+        env = _safe_arg(args.env, "env")
+        timestamp = _safe_arg(args.timestamp, "timestamp")
+        output_dir = _safe_output_dir(args.output_dir)
 
-    report_time = os.environ.get("REPORT_TIME") or ""
-    if isinstance(report_time, list):
-        report_time = " ".join(report_time)
-    report_time = str(report_time).strip("[]'\"")
+        report_time = str(os.environ.get("REPORT_TIME") or "").strip("[]'\"")
+        test_methods, failed_tests, test_run_id, retrieval_error = obtain_current_test_results(
+            args.username, args.test_results
+        )
 
-    coverage_map = fetch_all_coverage(args.username)
-    pass_rows, fail_rows = build_rows(coverage_map)
+        # Query aggregate coverage only after the test command has completed.
+        coverage_map = fetch_all_coverage(args.username)
+        pass_rows, fail_rows = build_rows(coverage_map)
+        failing_names = [name for name, covered, *_ in fail_rows if covered != "N/A"]
+        uncovered_map = fetch_uncovered_lines(args.username, failing_names)
 
-    # fetch uncovered lines only for failing classes (skip NO DATA ones)
-    failing_class_names = [name for name, covered, *_ in fail_rows if covered != "N/A"]
-    uncovered_map = fetch_uncovered_lines(args.username, failing_class_names) if failing_class_names else {}
+        generate_excel(
+            pass_rows,
+            fail_rows,
+            env,
+            report_time,
+            output_dir,
+            timestamp,
+            uncovered_map,
+            test_methods,
+            failed_tests,
+            test_run_id,
+            retrieval_error,
+        )
+        generate_markdown(
+            pass_rows,
+            fail_rows,
+            env,
+            report_time,
+            output_dir,
+            uncovered_map,
+            test_methods,
+            failed_tests,
+            test_run_id,
+            retrieval_error,
+        )
+        write_raw_log(pass_rows, fail_rows, env)
 
-    # fetch failed test method details
-    failed_tests = fetch_failed_tests(args.username)
+        print(
+            f"\nTest run: {test_run_id or 'Unavailable'} | "
+            f"Methods: {len(test_methods)} | Failed tests: {len(failed_tests)}"
+        )
+        print(
+            f"Coverage classes: {len(pass_rows) + len(fail_rows)} | "
+            f"Pass: {len(pass_rows)} | Fail: {len(fail_rows)}"
+        )
 
-    generate_excel(pass_rows, fail_rows, args.env, report_time,
-                   output_dir, args.timestamp, uncovered_map, failed_tests)
-    md_path = generate_markdown(pass_rows, fail_rows, args.env, report_time,
-                                output_dir, uncovered_map, failed_tests)
-    write_raw_log(pass_rows, fail_rows, args.env)
-    print(f"Markdown saved: {md_path}")
+        if failed_tests:
+            print(f"\nFAILED TEST METHODS ({len(failed_tests)}):")
+            for item in failed_tests:
+                print(f"\n  Test: {item['TestClass']}.{item['Method']}")
+                print(f"  Outcome: {item['Outcome']}")
+                print(f"  Line: {item['LineNumber'] or 'Unknown'}")
+                print(f"  Error: {item['Message'] or 'No error message returned'}")
+                print("  Stack trace:")
+                if item["StackTrace"]:
+                    for line in item["StackTrace"].splitlines():
+                        print(f"    {line}")
+                else:
+                    print("    No stack trace returned")
 
-    total = len(pass_rows) + len(fail_rows)
-    print(f"\nTotal: {total} | Pass: {len(pass_rows)} | Fail: {len(fail_rows)} | Failed Tests: {len(failed_tests)}")
+        if retrieval_error:
+            print(f"\nTEST RESULT ERROR: {retrieval_error}")
+            return 2
 
-    if failed_tests:
-        print(f"\nFAILED TEST METHODS ({len(failed_tests)}):")
-        for ft in failed_tests:
-            print(f"  {ft['TestClass']}.{ft['Method']} (line {ft['LineNumber']}): {ft['Message'][:120]}")
+        if failed_tests or fail_rows:
+            if failed_tests:
+                print(f"\nTEST CHECK FAILED: {len(failed_tests)} test method(s) failed.")
+            if fail_rows:
+                print(
+                    f"\nCOVERAGE CHECK FAILED: {len(fail_rows)} class(es) "
+                    f"below {THRESHOLD}%."
+                )
+            return 1
 
-    if fail_rows:
-        print(f"\nCOVERAGE CHECK FAILED - {len(fail_rows)} class(es) below {THRESHOLD}%.")
-        sys.exit(1)
+        print(
+            f"\nTEST AND COVERAGE CHECK PASSED: all tests passed and all "
+            f"{len(pass_rows)} classes meet {THRESHOLD}%."
+        )
+        return 0
 
-    print(f"\nCOVERAGE CHECK PASSED - all {len(pass_rows)} class(es) meet {THRESHOLD}%")
-    sys.exit(0)
+    except (ValueError, QueryError, OSError) as exc:
+        logging.error("%s", exc)
+        return 2
+    except Exception:
+        logging.exception("Unexpected report-generation failure")
+        return 2
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
