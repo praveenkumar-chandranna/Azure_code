@@ -13,6 +13,8 @@ trigger: none
 
 variables:
   - group: RCPL-Salesforce-Secrets
+  - name: NODE_OPTIONS
+    value: '--max-old-space-size=6144'
 
 pool:
   vmImage: ubuntu-latest
@@ -38,7 +40,36 @@ jobs:
           sf version
         displayName: "Install Salesforce CLI"
 
-      - script: pip install openpyxl --quiet
+      - bash: |
+          set +e
+          echo "=== Attempt 1: Install openpyxl via apt (bypasses PyPI) ==="
+          sudo apt-get update -qq
+          sudo apt-get install -y python3-openpyxl
+          APT_EXIT=$?
+
+          if [[ $APT_EXIT -eq 0 ]] && python3 -c "import openpyxl" 2>/dev/null; then
+            echo "openpyxl installed successfully via apt"
+          else
+            echo "=== apt install failed or package unavailable - falling back to pip with retries ==="
+            MAX_ATTEMPTS=5
+            ATTEMPT=1
+            until pip install openpyxl --quiet --default-timeout=100; do
+              if [[ $ATTEMPT -ge $MAX_ATTEMPTS ]]; then
+                echo "ERROR: pip install failed after $MAX_ATTEMPTS attempts"
+                break
+              fi
+              echo "pip install attempt $ATTEMPT failed - retrying in 10s..."
+              ATTEMPT=$((ATTEMPT + 1))
+              sleep 10
+            done
+          fi
+
+          echo "=== Verifying openpyxl is importable ==="
+          python3 -c "import openpyxl; print('openpyxl OK:', openpyxl.__version__)"
+          if [[ $? -ne 0 ]]; then
+            echo "ERROR: openpyxl could not be installed via apt or pip - failing job"
+            exit 1
+          fi
         displayName: "Install Python Dependencies"
 
       - task: DownloadSecureFile@1
@@ -85,11 +116,15 @@ jobs:
           FINAL_JSON="$RESULTS_DIR/test-run-final.json"
           mkdir -p "$RESULTS_DIR"
 
+          # NOTE: --code-coverage intentionally removed from this synchronous/polling
+          # call. The CLI process stays alive for up to --wait minutes and was
+          # re-serializing the growing coverage payload on every poll, causing
+          # Node heap exhaustion (OOM) on orgs with large test suites. Coverage
+          # is fetched once, after completion, via `sf apex get test --code-coverage` below.
           sf apex run test \
             --test-level RunLocalTests \
             --target-org "$(SFDX_AUTH_QA_USERNAME)" \
             --result-format json \
-            --code-coverage \
             --output-dir "$RESULTS_DIR" \
             --wait 120 > "$INITIAL_JSON"
           TEST_EXIT=$?
@@ -206,7 +241,36 @@ jobs:
           sf version
         displayName: "Install Salesforce CLI"
 
-      - script: pip install openpyxl --quiet
+      - bash: |
+          set +e
+          echo "=== Attempt 1: Install openpyxl via apt (bypasses PyPI) ==="
+          sudo apt-get update -qq
+          sudo apt-get install -y python3-openpyxl
+          APT_EXIT=$?
+
+          if [[ $APT_EXIT -eq 0 ]] && python3 -c "import openpyxl" 2>/dev/null; then
+            echo "openpyxl installed successfully via apt"
+          else
+            echo "=== apt install failed or package unavailable - falling back to pip with retries ==="
+            MAX_ATTEMPTS=5
+            ATTEMPT=1
+            until pip install openpyxl --quiet --default-timeout=100; do
+              if [[ $ATTEMPT -ge $MAX_ATTEMPTS ]]; then
+                echo "ERROR: pip install failed after $MAX_ATTEMPTS attempts"
+                break
+              fi
+              echo "pip install attempt $ATTEMPT failed - retrying in 10s..."
+              ATTEMPT=$((ATTEMPT + 1))
+              sleep 10
+            done
+          fi
+
+          echo "=== Verifying openpyxl is importable ==="
+          python3 -c "import openpyxl; print('openpyxl OK:', openpyxl.__version__)"
+          if [[ $? -ne 0 ]]; then
+            echo "ERROR: openpyxl could not be installed via apt or pip - failing job"
+            exit 1
+          fi
         displayName: "Install Python Dependencies"
 
       - task: DownloadSecureFile@1
@@ -253,11 +317,15 @@ jobs:
           FINAL_JSON="$RESULTS_DIR/test-run-final.json"
           mkdir -p "$RESULTS_DIR"
 
+          # NOTE: --code-coverage intentionally removed from this synchronous/polling
+          # call. The CLI process stays alive for up to --wait minutes and was
+          # re-serializing the growing coverage payload on every poll, causing
+          # Node heap exhaustion (OOM) on orgs with large test suites. Coverage
+          # is fetched once, after completion, via `sf apex get test --code-coverage` below.
           sf apex run test \
             --test-level RunLocalTests \
             --target-org "$(SFDX_AUTH_UAT_USERNAME)" \
             --result-format json \
-            --code-coverage \
             --output-dir "$RESULTS_DIR" \
             --wait 120 > "$INITIAL_JSON"
           TEST_EXIT=$?
