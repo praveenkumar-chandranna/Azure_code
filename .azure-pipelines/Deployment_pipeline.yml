@@ -60,11 +60,8 @@ jobs:
           echo "##vso[task.setvariable variable=ENVIRONMENT;isOutput=true]$ENVIRONMENT"
           echo "##vso[task.setvariable variable=SOURCE_BRANCH;isOutput=true]$SOURCE_BRANCH"
           echo "##vso[task.setvariable variable=TARGET_BRANCH;isOutput=true]$TARGET_BRANCH"
-          if [[ "$ENVIRONMENT" == "QA" || "$ENVIRONMENT" == "UAT" ]]; then
-            echo "##vso[task.setvariable variable=TEST_LEVEL;isOutput=true]NoTestRun"
-          else
-            echo "##vso[task.setvariable variable=TEST_LEVEL;isOutput=true]RunLocalTests"
-          fi
+          # Default test level. Final value will be determined by ResolveTests.
+          echo "##vso[task.setvariable variable=TEST_LEVEL;isOutput=true]RunLocalTests"
 
           if [[ -n "$VALIDATION_JOB_ID" && "$VALIDATION_JOB_ID" != "none" ]]; then
             echo "Quick Deploy mode - Validation Job ID: $VALIDATION_JOB_ID"
@@ -247,12 +244,8 @@ jobs:
           HAS_TEST=$([ -f "$(TC_PATH)" ] && [ -s "$(TC_PATH)" ] && echo "true" || echo "false")
           HAS_APEX=$(grep -cE '<name>(ApexClass|ApexTrigger)</name>' "$(MANIFEST_PATH)" 2>/dev/null; true)
 
-          if [[ "$(ENVIRONMENT)" == "QA" || "$(ENVIRONMENT)" == "UAT" ]]; then
-            echo "Target is $(ENVIRONMENT) - bypassing test run (NoTestRun)"
-            echo "##vso[task.setvariable variable=TEST_LEVEL;isOutput=true]NoTestRun"
-            echo "##vso[task.setvariable variable=TEST_CLASSES;isOutput=true]"
 
-          elif [[ "$HAS_APEX" -eq 0 ]]; then
+          if [[ "$HAS_APEX" -eq 0 ]]; then
             # No Apex in delta - check TestClass.txt for PROD, NoTestRun for lower orgs
             if [[ "$(ENVIRONMENT)" == "PROD" ]]; then
               if [[ -f "$(TC_PATH)" && -s "$(TC_PATH)" ]]; then
