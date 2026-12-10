@@ -86,6 +86,7 @@ TYPE_MAP = {
     "sharingTerritoryRules":              "SharingTerritoryRule",
     # ── Org Configuration ────────────────────────────────────────────────────
     "settings":                           "Settings",
+    "cachePartitions":                    "PlatformCachePartition",
     "tabs":                               "CustomTab",
     "applications":                       "CustomApplication",
     "customMetadata":                     "CustomMetadata",
@@ -371,7 +372,7 @@ def strip_suffix(name):
         r'|genAiPromptTemplate|genAiPlugin|genAiFunction|genAiPlanner'
         r'|waveApplication|waveDashboard|waveDataflow|waveDataset|waveLens|waveRecipe|waveXmd'
         r'|webStore|webStoreTemplate|slackApp|enablementProgram'
-        r'|settings|site|documentGenerationSetting|md|resource|asset|cls|trigger|page|component|app'
+        r'|settings|cachePartition|site|documentGenerationSetting|md|resource|asset|cls|trigger|page|component|app'
         r'|apt|appMenu|campaignInfluenceModel|applicationSubtypeDefinition|businessProcessTypeDefinition'
         r'|explainabilityActionDefinition|explainabilityActionVersion|platformEventSubscriberConfig'
         r'|actionableListDefinition|iframeWhiteListUrlSettings|inboundCertificate'
