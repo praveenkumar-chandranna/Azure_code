@@ -80,7 +80,7 @@ jobs:
   # Pre_Validation_Build and fails the PR on any failing suite or on coverage
   # falling below the coverageThreshold defined in jest.config.js.
   - job: LWC_Jest_Tests
-    displayName: "LWC Jest Unit Tests"
+    displayName: LWC Jest Unit Tests
     timeoutInMinutes: 30
     dependsOn: check_source_branch
     condition: eq(dependencies.check_source_branch.outputs['verify.should_validate'], 'true')
@@ -93,6 +93,20 @@ jobs:
           versionSource: 'spec'
           version: '22.x'
 
+      - script: |
+          # Fail fast with a clear message: without package.json, npm install is a silent no-op
+          # and the test script cannot run, so the failure would otherwise look like a Jest problem.
+          if [[ ! -f package.json ]]; then
+            echo "##[error]package.json is not committed at the repo root. The LWC Jest job needs it (jest.config.js requires @salesforce/sfdx-lwc-jest)."
+            exit 1
+          fi
+          if ! node -e "const s=require('./package.json').scripts||{}; process.exit(s['test:unit:coverage']?0:1)"; then
+            echo "##[error]package.json has no 'test:unit:coverage' script."
+            exit 1
+          fi
+          echo "Jest script: $(node -p "require('./package.json').scripts['test:unit:coverage']")"
+        displayName: "Preflight - verify Jest setup"
+
       - task: Cache@2
         displayName: "Cache npm packages"
         inputs:
@@ -100,20 +114,98 @@ jobs:
           restoreKeys: |
             npm | "$(Agent.OS)"
           path: $(Pipeline.Workspace)/.npm
-
-      # No package-lock.json is committed, so npm ci is not available.
       - script: npm install --no-audit --no-fund --cache "$(Pipeline.Workspace)/.npm"
         displayName: "Install npm dependencies"
-        
       - script: |
-          npm run test:unit:coverage -- -- \
-            --ci \
-            --runInBand \
-            --coverageReporters=text-summary \
-            --coverageReporters=cobertura \
-            --coverageReporters=lcov
-        displayName: "Run LWC Jest tests with coverage (enforces coverageThreshold)"
-
+          set +e
+          # sfdx-lwc-jest only forwards arguments placed after its own "--", so npm needs "-- --" here.
+          # --runInBand is dropped so one suite that crashes cannot stop the JSON report from being written.
+          npm run test:unit:coverage -- -- --ci --json --outputFile="$(Build.SourcesDirectory)/jest-results.json" --coverageReporters=json-summary --coverageReporters=text-summary --coverageReporters=cobertura --coverageReporters=lcov > "$(Build.SourcesDirectory)/jest-console.log" 2>&1
+          STATUS=$?
+          cat "$(Build.SourcesDirectory)/jest-console.log"
+          echo "Jest exit code: $STATUS"
+          echo "##vso[task.setvariable variable=JEST_EXIT_CODE]$STATUS"
+          ls -lh "$(Build.SourcesDirectory)/jest-results.json" "$(Build.SourcesDirectory)/coverage/coverage-summary.json" 2>/dev/null || true
+          if [[ ! -s "$(Build.SourcesDirectory)/jest-results.json" ]]; then
+            echo "##[error]Jest did not write jest-results.json (exit $STATUS). The test report and summary are unavailable - check the Jest output above."
+            [[ "$STATUS" -eq 0 ]] && STATUS=1
+          fi
+          exit "$STATUS"
+        displayName: Run LWC Jest tests with coverage
+      - script: |
+          python3 - <<'PYJEST'
+          import json, pathlib, re
+          root = pathlib.Path.cwd()
+          log = (root / 'jest-console.log').read_text(errors='replace') if (root / 'jest-console.log').exists() else ''
+          report = root / 'jest-results.json'
+          summary = root / 'lwc-jest-summary.md'
+          def safe(value):
+              return str(value).replace('|', '\\|').replace('\n', ' ').replace('\r', ' ').replace('`', "'")[:300]
+          def component(path):
+              parts = pathlib.PurePosixPath(str(path).replace('\\', '/')).parts
+              return parts[parts.index('lwc') + 1] if 'lwc' in parts and parts.index('lwc') + 1 < len(parts) else pathlib.Path(path).stem
+          suites, details, data = {}, [], None
+          if report.exists():
+              try: data = json.loads(report.read_text())
+              except (ValueError, OSError) as exc: details.append(('Jest', 'Report Error', str(exc)))
+          if data:
+              for suite in data.get('testResults', []):
+                  name = component(suite.get('name', 'unknown'))
+                  row = suites.setdefault(name, {'status': 'PASS', 'warnings': 0, 'errors': 0})
+                  if suite.get('status', '').lower() not in ('passed', 'pass'): row['status'] = 'FAIL'
+                  row['errors'] += sum(x.get('status') == 'failed' for x in suite.get('assertionResults', []))
+                  for item in suite.get('console', []) or []:
+                      typ, msg = item.get('type', ''), item.get('message', '')
+                      if typ == 'warn': row['warnings'] += 1
+                      if typ == 'error': row['errors'] += 1
+                      if typ in ('warn', 'error'): details.append((name, typ.title(), msg.splitlines()[0] if msg else ''))
+          for m in re.finditer(r'^\s*(PASS|FAIL)\s+([^\s]+\.test\.[jt]sx?)(?:\s|$)', log, re.M):
+              name = component(m.group(2))
+              row = suites.setdefault(name, {'status': 'PASS', 'warnings': 0, 'errors': 0})
+              if m.group(1) == 'FAIL': row['status'] = 'FAIL'
+          for m in re.finditer(r'\[LWC Warn\]\([^\n]*?/lwc/([^/]+)/[^\n]*?\):\s*([^\n]+)', log):
+              name, message = m.groups()
+              suites.setdefault(name, {'status': 'UNKNOWN', 'warnings': 0, 'errors': 0})['warnings'] += 1
+              details.append((name, 'LWC Warning', message))
+          seen, current = set(), None
+          for line in log.splitlines():
+              m = re.match(r'^\s*(?:PASS|FAIL)\s+([^\s]+\.test\.[jt]sx?)', line)
+              if m: current = component(m.group(1))
+              if 'Could not parse CSS stylesheet' in line:
+                  key = (current or 'Jest console', 'Could not parse CSS stylesheet')
+                  if key not in seen:
+                      seen.add(key)
+                      suites.setdefault(key[0], {'status': 'UNKNOWN', 'warnings': 0, 'errors': 0})['errors'] += 1
+                      details.append((key[0], 'Console Error', key[1]))
+          lines = ['# LWC Jest Test Results', '', '| Component / Suite | Status | Warnings | Console Errors | Result |', '|---|---|---:|---:|---|']
+          for name, row in sorted(suites.items()):
+              status, warnings, errors = row['status'], row['warnings'], row['errors']
+              result = 'Failed' if status == 'FAIL' else 'Warning / Error' if warnings or errors else 'Passed' if status == 'PASS' else 'Unknown'
+              lines.append(f'| {safe(name)} | {status} | {warnings} | {errors} | {result} |')
+          if not suites: lines.append('| No suites detected | UNKNOWN | 0 | 0 | Inspect Jest console log |')
+          if data: lines += ['', f"**Suites:** {data.get('numPassedTestSuites', 0)} passed, {data.get('numFailedTestSuites', 0)} failed, {data.get('numPendingTestSuites', 0)} pending."]
+          lines += ['', '## Warnings and Console Errors', '', '| Component | Type | Message |', '|---|---|---|']
+          for name, typ, msg in details[:100]: lines.append(f'| {safe(name)} | {safe(typ)} | {safe(msg)} |')
+          if not details: lines.append('| - | - | None reported |')
+          lines += ['', '## Coverage Summary', '', '| Metric | Actual | Threshold | Status |', '|---|---:|---|---|']
+          metrics = {}
+          coverage = root / 'coverage' / 'coverage-summary.json'
+          if coverage.exists():
+              try: metrics = {k: v.get('pct') for k, v in json.loads(coverage.read_text()).get('total', {}).items()}
+              except (ValueError, OSError): pass
+          if not metrics:
+              for key, val in re.findall(r'^\s*(Statements|Branches|Functions|Lines)\s*:\s*([\d.]+)%', log, re.M | re.I): metrics[key.lower()] = float(val)
+          for key in ('statements', 'branches', 'functions', 'lines'):
+              value = metrics.get(key)
+              status_txt = 'Enforced by Jest' if value is not None else 'Not reported - Jest wrote no coverage data'
+              lines.append(f'| {key.title()} | {value if value is not None else "N/A"}{"%" if value is not None else ""} | jest.config.js | {status_txt} |')
+          lines += ['', 'Console warnings/errors are informational. Test failures and coverage thresholds continue to fail Jest.', '']
+          if not report.exists(): lines.append('**Diagnostic:** Jest JSON output missing; suite statuses were recovered from console logs where possible.')
+          summary.write_text('\n'.join(lines) + '\n')
+          print(f'##vso[task.uploadsummary]{summary}')
+          PYJEST
+        displayName: Publish LWC Jest Summary Tables
+        condition: always()
       - task: PublishCodeCoverageResults@2
         displayName: "Publish LWC Jest coverage"
         condition: succeededOrFailed()
@@ -369,20 +461,44 @@ jobs:
           sf plugins install @salesforce/plugin-code-analyzer@latest
         displayName: "Install Salesforce Code Analyzer Plugin"
       - script: |
+          # Remove any stale results so a failed scan can never pass on old output
+          rm -f "$(Build.SourcesDirectory)/scanner-results.json" "$(Build.SourcesDirectory)/scanner-results.html"
+
+          # A non-zero exit from the analyzer may just mean it found violations
+          # (severity thresholds are enforced in the next step), so it is not fatal by itself.
+          # The scan is only considered successful if it produced a valid results file.
+          set +e
           sf code-analyzer run \
             --target "$(Build.SourcesDirectory)/force-app" \
             --output-file "$(Build.SourcesDirectory)/scanner-results.json" \
-            --output-file "$(Build.SourcesDirectory)/scanner-results.html" || true
+            --output-file "$(Build.SourcesDirectory)/scanner-results.html"
+          SCAN_EXIT=$?
+          set -e
+
+          JSON="$(Build.SourcesDirectory)/scanner-results.json"
+          if [[ ! -s "$JSON" ]]; then
+            echo "ERROR: Code Analyzer did not produce $JSON (exit code $SCAN_EXIT) - failing the scan"
+            exit 1
+          fi
+          if ! jq empty "$JSON" 2>/dev/null; then
+            echo "ERROR: Code Analyzer results file is not valid JSON (exit code $SCAN_EXIT) - failing the scan"
+            exit 1
+          fi
+          echo "Code Analyzer finished (exit code $SCAN_EXIT) and produced valid results."
         displayName: "Run Salesforce Code Analyzer (Full Scan)"
 
       - script: |
-          if [[ ! -f "$(Build.SourcesDirectory)/scanner-results.json" ]]; then
-            echo "No scanner results found - skipping"
-            exit 0
+          JSON="$(Build.SourcesDirectory)/scanner-results.json"
+          # Fail closed: never skip the severity gate because results are missing or unreadable
+          if [[ ! -s "$JSON" ]]; then
+            echo "ERROR: scanner-results.json not found - cannot enforce severity thresholds"
+            exit 1
+          fi
+          if ! jq empty "$JSON" 2>/dev/null; then
+            echo "ERROR: scanner-results.json is not valid JSON - cannot enforce severity thresholds"
+            exit 1
           fi
           IST_TIME=$(TZ='Asia/Kolkata' date +'%d-%m-%Y %H:%M:%S IST')
-
-          JSON="$(Build.SourcesDirectory)/scanner-results.json"
 
           # Write jq filters to temp files (handles both v3 array and v4 {violations:[]} formats)
           printf '%s\n' '(if type=="array" then .[] else .violations[]? end) | . as $v | ($v.severity | numbers) as $s | (($v.locations[0].file // $v.fileName // $v.file // "unknown") | split("/") | last) as $f | ($v.locations[0].startLine // $v.line // "?") as $l | select($s <= 3) | "[SEV-"+($s|tostring)+"] "+$f+":"+($l|tostring)+" - "+($v.rule // $v.ruleName // "")+" | "+($v.message|gsub("\n";" ")|gsub("\r";" "))' > /tmp/jq_fail_log.jq
