@@ -76,6 +76,50 @@ jobs:
           echo "=============================================="
         displayName: "Notify - Invalid Branch Pair "
 
+  # LWC unit tests (Jest). Needs no Salesforce org, so it runs in parallel with
+  # Pre_Validation_Build and fails the PR on any failing suite or on coverage
+  # falling below the coverageThreshold defined in jest.config.js.
+  - job: LWC_Jest_Tests
+    displayName: "LWC Jest Unit Tests"
+    timeoutInMinutes: 30
+    dependsOn: check_source_branch
+    condition: eq(dependencies.check_source_branch.outputs['verify.should_validate'], 'true')
+    steps:
+      - checkout: self
+
+      - task: UseNode@1
+        displayName: "Setup Node.js 22"
+        inputs:
+          versionSource: 'spec'
+          version: '22.x'
+
+      - task: Cache@2
+        displayName: "Cache npm packages"
+        inputs:
+          key: 'npm | "$(Agent.OS)" | package.json'
+          restoreKeys: |
+            npm | "$(Agent.OS)"
+          path: $(Pipeline.Workspace)/.npm
+
+      # No package-lock.json is committed, so npm ci is not available.
+      - script: npm install --no-audit --no-fund --cache "$(Pipeline.Workspace)/.npm"
+        displayName: "Install npm dependencies"
+        
+      - script: |
+          npm run test:unit:coverage -- -- \
+            --ci \
+            --runInBand \
+            --coverageReporters=text-summary \
+            --coverageReporters=cobertura \
+            --coverageReporters=lcov
+        displayName: "Run LWC Jest tests with coverage (enforces coverageThreshold)"
+
+      - task: PublishCodeCoverageResults@2
+        displayName: "Publish LWC Jest coverage"
+        condition: succeededOrFailed()
+        inputs:
+          summaryFileLocation: "$(Build.SourcesDirectory)/coverage/cobertura-coverage.xml"
+
   - job: Pre_Validation_Build
     displayName: "Pre Validation Build"
     timeoutInMinutes: 180
