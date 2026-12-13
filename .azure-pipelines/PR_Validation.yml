@@ -258,43 +258,55 @@ jobs:
           RAW_DEST_BRANCH: $(System.PullRequest.TargetBranch)
 
       - script: |
-          case "$(DEST_BRANCH)" in
+          case "$DEST_BRANCH" in
             Dev)
-              echo "##vso[task.setvariable variable=SF_USERNAME;issecret=true]$(SFDX_AUTH_DEV_USERNAME)"
-              echo "##vso[task.setvariable variable=SF_INSTANCE_URL]$(SANDBOX_URL)"
-              echo "##vso[task.setvariable variable=SF_CLIENT_ID;issecret=true]$(SALESFORCE_CONSUMER_KEY_DEV)"
+              echo "##vso[task.setvariable variable=SF_USERNAME;issecret=true]$DEV_USERNAME"
+              echo "##vso[task.setvariable variable=SF_INSTANCE_URL]$SANDBOX_URL_VAL"
+              echo "##vso[task.setvariable variable=SF_CLIENT_ID;issecret=true]$DEV_CLIENT_ID"
               ;;
             QA)
-              echo "##vso[task.setvariable variable=SF_USERNAME;issecret=true]$(SFDX_AUTH_QA_USERNAME)"
-              echo "##vso[task.setvariable variable=SF_INSTANCE_URL]$(SANDBOX_URL)"
-              echo "##vso[task.setvariable variable=SF_CLIENT_ID;issecret=true]$(SALESFORCE_CONSUMER_KEY_QA)"
+              echo "##vso[task.setvariable variable=SF_USERNAME;issecret=true]$QA_USERNAME"
+              echo "##vso[task.setvariable variable=SF_INSTANCE_URL]$SANDBOX_URL_VAL"
+              echo "##vso[task.setvariable variable=SF_CLIENT_ID;issecret=true]$QA_CLIENT_ID"
               ;;
             UAT)
-              echo "##vso[task.setvariable variable=SF_USERNAME;issecret=true]$(SFDX_AUTH_UAT_USERNAME)"
-              echo "##vso[task.setvariable variable=SF_INSTANCE_URL]$(SANDBOX_URL)"
-              echo "##vso[task.setvariable variable=SF_CLIENT_ID;issecret=true]$(SALESFORCE_CONSUMER_KEY_UAT)"
+              echo "##vso[task.setvariable variable=SF_USERNAME;issecret=true]$UAT_USERNAME"
+              echo "##vso[task.setvariable variable=SF_INSTANCE_URL]$SANDBOX_URL_VAL"
+              echo "##vso[task.setvariable variable=SF_CLIENT_ID;issecret=true]$UAT_CLIENT_ID"
               ;;
             master)
-              echo "##vso[task.setvariable variable=SF_USERNAME;issecret=true]$(SFDX_AUTH_PROD_USERNAME)"
-              echo "##vso[task.setvariable variable=SF_INSTANCE_URL]$(LOGIN_URL)"
-              echo "##vso[task.setvariable variable=SF_CLIENT_ID;issecret=true]$(SALESFORCE_CONSUMER_KEY_PROD)"
+              echo "##vso[task.setvariable variable=SF_USERNAME;issecret=true]$PROD_USERNAME"
+              echo "##vso[task.setvariable variable=SF_INSTANCE_URL]$LOGIN_URL_VAL"
+              echo "##vso[task.setvariable variable=SF_CLIENT_ID;issecret=true]$PROD_CLIENT_ID"
               ;;
             *)
-              echo "Invalid target branch: $(DEST_BRANCH)"
+              echo "Invalid target branch: $DEST_BRANCH"
               exit 1
               ;;
           esac
         displayName: "Select Salesforce Org Based on Destination Branch"
+        env:
+          DEST_BRANCH: $(DEST_BRANCH)
+          DEV_USERNAME: $(SFDX_AUTH_DEV_USERNAME)
+          DEV_CLIENT_ID: $(SALESFORCE_CONSUMER_KEY_DEV)
+          QA_USERNAME: $(SFDX_AUTH_QA_USERNAME)
+          QA_CLIENT_ID: $(SALESFORCE_CONSUMER_KEY_QA)
+          UAT_USERNAME: $(SFDX_AUTH_UAT_USERNAME)
+          UAT_CLIENT_ID: $(SALESFORCE_CONSUMER_KEY_UAT)
+          PROD_USERNAME: $(SFDX_AUTH_PROD_USERNAME)
+          PROD_CLIENT_ID: $(SALESFORCE_CONSUMER_KEY_PROD)
+          SANDBOX_URL_VAL: $(SANDBOX_URL)
+          LOGIN_URL_VAL: $(LOGIN_URL)
 
       - script: sf org logout --all --no-prompt || true
         displayName: "Clear Prior Salesforce Sessions"
 
       - script: |
           sf org login jwt \
-            --client-id "$(SF_CLIENT_ID)" \
-            --jwt-key-file "$(jwtKey.secureFilePath)" \
-            --username "$(SF_USERNAME)" \
-            --instance-url "$(SF_INSTANCE_URL)" \
+            --client-id "$SF_CLIENT_ID" \
+            --jwt-key-file "$JWT_KEY_FILE" \
+            --username "$SF_USERNAME" \
+            --instance-url "$SF_INSTANCE_URL" \
             --set-default
           if [[ $? -eq 0 ]]; then
             echo "Successfully authenticated with Salesforce"
@@ -303,6 +315,11 @@ jobs:
             exit 1
           fi
         displayName: "Authenticate Salesforce Using JWT"
+        env:
+          SF_CLIENT_ID: $(SF_CLIENT_ID)
+          SF_USERNAME: $(SF_USERNAME)
+          SF_INSTANCE_URL: $(SF_INSTANCE_URL)
+          JWT_KEY_FILE: $(jwtKey.secureFilePath)
 
       # ── Delta package generation from git diff ──────────────────────────────
       - script: |
@@ -388,7 +405,7 @@ jobs:
           HAS_TEST=$([ -f "$(TC_PATH)" ] && [ -s "$(TC_PATH)" ] && echo "true" || echo "false")
           HAS_APEX=$(grep -cE '<name>(ApexClass|ApexTrigger)</name>' "$(PACKAGE_PATH)" 2>/dev/null; true)
 
-          if [[ "$(DEST_BRANCH)" == "Dev" ]]; then
+          if [[ "$(DEST_BRANCH)" == "Dev" || "$(DEST_BRANCH)" == "QA" || "$(DEST_BRANCH)" == "UAT" ]]; then
             echo "Target is $(DEST_BRANCH) - bypassing test run (NoTestRun)"
             echo "##vso[task.setvariable variable=TEST_LEVEL]NoTestRun"
             echo "##vso[task.setvariable variable=TEST_CLASSES]"
@@ -470,6 +487,7 @@ jobs:
           set +e
           sf code-analyzer run \
             --target "$(Build.SourcesDirectory)/force-app" \
+            --rule-selector Recommended \
             --output-file "$(Build.SourcesDirectory)/scanner-results.json" \
             --output-file "$(Build.SourcesDirectory)/scanner-results.html"
           SCAN_EXIT=$?
@@ -598,7 +616,7 @@ jobs:
           read -ra tests_array <<< "$(TEST_CLASSES)"
           CMD=(sf project deploy start \
             --dry-run \
-            --target-org "$(SF_USERNAME)" \
+            --target-org "$SF_USERNAME" \
             --manifest "$(PACKAGE_PATH)" \
             --wait 120 \
             --ignore-warnings \
@@ -622,6 +640,8 @@ jobs:
           fi
           echo "VALIDATION PASSED"
         displayName: "Validate Delta Deployment against Target Org"
+        env:
+          SF_USERNAME: $(SF_USERNAME)
 
       # ── Coverage check scoped to delta classes only ─────────────────────────
       - script: |

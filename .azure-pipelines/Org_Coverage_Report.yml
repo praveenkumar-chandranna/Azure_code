@@ -95,12 +95,13 @@ jobs:
 
       - script: |
           sf data query \
-            --query "SELECT Name FROM ApexClass WHERE IsTest = true ORDER BY Name" \
+            --query "SELECT Name, Body FROM ApexClass ORDER BY Name" \
             --target-org "$(SFDX_AUTH_QA_USERNAME)" \
             --use-tooling-api \
             --json > /tmp/qa_test_classes.json
           if jq -e '.result.records' /tmp/qa_test_classes.json > /dev/null 2>&1; then
-            jq -r '[.result.records[].Name] | join(" ")' /tmp/qa_test_classes.json \
+            # ApexClass has no IsTest field in the Tooling API; filter by @isTest annotation in Body
+            jq -r '[.result.records[] | select((.Body // "") | test("@isTest"; "i")) | .Name] | join(" ")' /tmp/qa_test_classes.json \
               > "$(Build.SourcesDirectory)/TestClass.txt"
             echo "TestClass.txt updated: $(wc -w < "$(Build.SourcesDirectory)/TestClass.txt") test classes"
           else
@@ -296,12 +297,13 @@ jobs:
 
       - script: |
           sf data query \
-            --query "SELECT Name FROM ApexClass WHERE IsTest = true ORDER BY Name" \
+            --query "SELECT Name, Body FROM ApexClass ORDER BY Name" \
             --target-org "$(SFDX_AUTH_UAT_USERNAME)" \
             --use-tooling-api \
             --json > /tmp/uat_test_classes.json
           if jq -e '.result.records' /tmp/uat_test_classes.json > /dev/null 2>&1; then
-            jq -r '[.result.records[].Name] | join(" ")' /tmp/uat_test_classes.json \
+            # ApexClass has no IsTest field in the Tooling API; filter by @isTest annotation in Body
+            jq -r '[.result.records[] | select((.Body // "") | test("@isTest"; "i")) | .Name] | join(" ")' /tmp/uat_test_classes.json \
               > "$(Build.SourcesDirectory)/TestClass.txt"
             echo "TestClass.txt updated: $(wc -w < "$(Build.SourcesDirectory)/TestClass.txt") test classes"
           else
