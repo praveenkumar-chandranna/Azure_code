@@ -1,0 +1,455 @@
+trigger: none
+
+# ── Branch / Tag picker ───────────────────────────────────────────────────────
+# When running this pipeline in Azure DevOps, click "Run pipeline" and use
+# "Resources" -> "Repositories" -> select the branch or tag you want to package.
+resources:
+  repositories:
+    - repository: self
+      type: git
+      ref: refs/heads/Dev   # default branch shown in the picker
+
+parameters:
+  - name: environment
+    displayName: "Target Org"
+    type: string
+    default: QA
+    values:
+      - QA
+      - UAT
+      - PROD
+
+  - name: test_level
+    displayName: "Test Level"
+    type: string
+    default: RunSpecifiedTests
+    values:
+      - RunSpecifiedTests
+      - NoTestRun
+      - RunLocalTests
+
+variables:
+  - group: RCPL-Salesforce-Secrets
+  - name: API_VERSION
+    value: "67.0"
+
+pool:
+  vmImage: ubuntu-latest
+
+jobs:
+  - job: Branch_Package_Validate
+    displayName: "Package & Validate -> ${{ parameters.environment }}"
+    timeoutInMinutes: 180
+    steps:
+
+      # ── Set org credentials from selected environment ─────────────────────────
+      - script: |
+          case "${{ parameters.environment }}" in
+            QA)
+              echo "##vso[task.setvariable variable=SF_CLIENT_ID]$(SALESFORCE_CONSUMER_KEY_QA)"
+              echo "##vso[task.setvariable variable=SF_USERNAME]$(SFDX_AUTH_QA_USERNAME)"
+              echo "##vso[task.setvariable variable=SF_LOGIN_URL]$(SANDBOX_URL)"
+              ;;
+            UAT)
+              echo "##vso[task.setvariable variable=SF_CLIENT_ID]$(SALESFORCE_CONSUMER_KEY_UAT)"
+              echo "##vso[task.setvariable variable=SF_USERNAME]$(SFDX_AUTH_UAT_USERNAME)"
+              echo "##vso[task.setvariable variable=SF_LOGIN_URL]$(SANDBOX_URL)"
+              ;;
+            PROD)
+              echo "##vso[task.setvariable variable=SF_CLIENT_ID]$(SALESFORCE_CONSUMER_KEY_PROD)"
+              echo "##vso[task.setvariable variable=SF_USERNAME]$(SFDX_AUTH_PROD_USERNAME)"
+              echo "##vso[task.setvariable variable=SF_LOGIN_URL]$(LOGIN_URL)"
+              ;;
+          esac
+
+          # Derive a safe name from the checked-out ref for artifact naming
+          # Build.SourceBranchName gives the branch/tag name automatically
+          SAFE_REF="${BUILD_SOURCE_BRANCH_NAME//\//_}"
+          echo "##vso[task.setvariable variable=SAFE_REF]$SAFE_REF"
+          echo "Ref      : $(Build.SourceBranchName)"
+          echo "Target   : ${{ parameters.environment }}"
+          echo "TestLevel: ${{ parameters.test_level }}"
+        displayName: "Set Environment Variables"
+        env:
+          BUILD_SOURCE_BRANCH_NAME: $(Build.SourceBranchName)
+
+      - checkout: self
+        fetchDepth: 0
+        persistCredentials: true
+
+      - task: UseNode@1
+        displayName: "Setup Node.js 22"
+        inputs:
+          versionSource: spec
+          version: "22.x"
+
+      - script: |
+          npm uninstall -g @salesforce/cli || true
+          npm install -g @salesforce/cli@latest
+          sf version
+        displayName: "Install Latest Salesforce CLI"
+
+      - task: DownloadSecureFile@1
+        name: jwtKey
+        displayName: "Download JWT Key Secure File"
+        inputs:
+          secureFile: "server.key"
+
+      - script: chmod 600 "$(jwtKey.secureFilePath)"
+        displayName: "Set JWT Key Permissions"
+
+      - script: sf org logout --all --no-prompt || true
+        displayName: "Clear Prior Salesforce Sessions"
+
+      - script: |
+          sf org login jwt \
+            --client-id "$(SF_CLIENT_ID)" \
+            --jwt-key-file "$(jwtKey.secureFilePath)" \
+            --username "$(SF_USERNAME)" \
+            --instance-url "$(SF_LOGIN_URL)" \
+            --set-default
+        displayName: "Authenticate to Target Org"
+
+      # ── Enumerate ALL force-app/ files from the checked-out branch/tag ───────
+      # Excludes objectTranslations/ and standard object sub-folders to stay
+      # under the Metadata API 10,000 zip entry limit.
+      - script: |
+          rm -f /tmp/changed_files.txt
+          echo "#BUILD_ID=$(Build.BuildId)" > /tmp/changed_files.txt
+
+          cat << 'PYEOF' > /tmp/filter_files.py
+          import sys, re
+          STD_OBJ_SUBS = {'fields','listViews','recordTypes','compactLayouts','fieldSets',
+                          'businessProcesses','webLinks','sharingReasons','indexes','validationRules'}
+          for line in sys.stdin:
+              p = line.strip()
+              parts = p.split('/')
+              # parts: force-app/main/default/<folder>/...
+              if len(parts) > 3 and parts[3] == 'objectTranslations':
+                  continue
+              if len(parts) > 5 and parts[3] == 'objects':
+                  obj = parts[4]
+                  if not re.search(r'(__c|__mdt|__e|__b|__x)$', obj, re.I) and parts[5] in STD_OBJ_SUBS:
+                      continue
+              print(p)
+          PYEOF
+
+          find "$(Build.SourcesDirectory)/force-app" -type f \
+            | sed "s|$(Build.SourcesDirectory)/||" \
+            | sed 's|\\|/|g' \
+            | python3 /tmp/filter_files.py \
+            >> /tmp/changed_files.txt
+
+          TOTAL=$(grep -c '^force-app/' /tmp/changed_files.txt || true)
+          echo "Branch/Tag  : $(Build.SourceBranchName)"
+          echo "Total files : $TOTAL"
+          if [[ "$TOTAL" -eq 0 ]]; then
+            echo "ERROR: No force-app/ files found"
+            exit 1
+          fi
+        displayName: "Enumerate All force-app Files from Branch/Tag"
+
+      # ── Generate consolidated package.xml, TestClass.txt, MainClass.txt ──────
+      - script: |
+          python3 "$(Build.SourcesDirectory)/scripts/gen_artifacts.py"
+          if [[ $? -ne 0 ]]; then
+            echo "ERROR: gen_artifacts.py failed - no metadata found"
+            exit 1
+          fi
+          PACKAGE_PATH="$(Build.SourcesDirectory)/manifest/$(SAFE_REF)_package.xml"
+          TC_PATH="$(Build.SourcesDirectory)/manifest/$(SAFE_REF)_TestClass.txt"
+          MC_PATH="$(Build.SourcesDirectory)/manifest/$(SAFE_REF)_MainClass.txt"
+          if [[ ! -f "$PACKAGE_PATH" ]]; then
+            echo "ERROR: package.xml not generated at $PACKAGE_PATH"
+            exit 1
+          fi
+          echo "##vso[task.setvariable variable=PACKAGE_PATH]$PACKAGE_PATH"
+          echo "##vso[task.setvariable variable=TC_PATH]$TC_PATH"
+          echo "##vso[task.setvariable variable=MC_PATH]$MC_PATH"
+        displayName: "Generate Consolidated package.xml & TestClass.txt"
+        env:
+          FEATURE_BRANCH: $(SAFE_REF)
+          BUILD_SOURCES:  $(Build.SourcesDirectory)
+          API_VERSION:    $(API_VERSION)
+          DIFF_FROM:      ""
+          DIFF_TO:        ""
+
+      # ── Resolve final test level & test classes ───────────────────────────────
+      # If user chose NoTestRun or RunLocalTests -> use as-is.
+      # If user chose RunSpecifiedTests -> resolve from TestClass.txt generated above.
+      - script: |
+          CHOSEN="${{ parameters.test_level }}"
+
+          if [[ "$CHOSEN" == "NoTestRun" ]]; then
+            echo "User selected NoTestRun"
+            echo "##vso[task.setvariable variable=TEST_LEVEL]NoTestRun"
+            echo "##vso[task.setvariable variable=TEST_CLASSES]"
+
+          elif [[ "$CHOSEN" == "RunLocalTests" ]]; then
+            echo "User selected RunLocalTests"
+            echo "##vso[task.setvariable variable=TEST_LEVEL]RunLocalTests"
+            echo "##vso[task.setvariable variable=TEST_CLASSES]"
+
+          else
+            # RunSpecifiedTests - resolve from TestClass.txt
+            HAS_TEST=$([ -f "$(TC_PATH)" ] && [ -s "$(TC_PATH)" ] && echo "true" || echo "false")
+            HAS_MAIN=$([ -f "$(MC_PATH)" ] && [ -s "$(MC_PATH)" ] && echo "true" || echo "false")
+
+            if [[ "$HAS_TEST" == "true" ]]; then
+              TEST_CLASSES=$(paste -sd ' ' "$(TC_PATH)")
+              echo "RunSpecifiedTests: $TEST_CLASSES"
+              echo "##vso[task.setvariable variable=TEST_LEVEL]RunSpecifiedTests"
+              echo "##vso[task.setvariable variable=TEST_CLASSES]$TEST_CLASSES"
+
+            elif [[ "$HAS_MAIN" == "true" ]]; then
+              # No test class file - search repo for @isTest classes referencing main classes
+              echo "No TestClass.txt - searching repo for test classes..."
+              FOUND_TESTS=""
+              CLASSES_DIR="$(Build.SourcesDirectory)/force-app/main/default/classes"
+              while IFS= read -r main_class; do
+                MATCH=$(grep -rl "$main_class" "$CLASSES_DIR" --include="*.cls" 2>/dev/null | while read -r f; do
+                  if grep -qiE '@isTest' "$f"; then basename "$f" .cls; fi
+                done | tr '\n' ' ')
+                [[ -n "$MATCH" ]] && FOUND_TESTS="$FOUND_TESTS $MATCH"
+              done < "$(MC_PATH)"
+              FOUND_TESTS=$(echo "$FOUND_TESTS" | xargs)
+              if [[ -n "$FOUND_TESTS" ]]; then
+                echo "Found test classes: $FOUND_TESTS"
+                echo "##vso[task.setvariable variable=TEST_LEVEL]RunSpecifiedTests"
+                echo "##vso[task.setvariable variable=TEST_CLASSES]$FOUND_TESTS"
+              else
+                echo "WARNING: No test classes found - falling back to RunLocalTests"
+                echo "##vso[task.setvariable variable=TEST_LEVEL]RunLocalTests"
+                echo "##vso[task.setvariable variable=TEST_CLASSES]"
+              fi
+
+            else
+              echo "No Apex classes in package - falling back to NoTestRun"
+              echo "##vso[task.setvariable variable=TEST_LEVEL]NoTestRun"
+              echo "##vso[task.setvariable variable=TEST_CLASSES]"
+            fi
+          fi
+        displayName: "Resolve Test Level & Test Classes"
+
+      - script: |
+          echo "=========================================="
+          echo "Branch/Tag  : $(Build.SourceBranchName)"
+          echo "Target Org  : ${{ parameters.environment }}"
+          echo "Test Level  : $(TEST_LEVEL)"
+          echo "Test Classes: $(TEST_CLASSES)"
+          echo "Package     : $(PACKAGE_PATH)"
+          echo "=========================================="
+          echo "package.xml contents:"
+          cat "$(PACKAGE_PATH)"
+        displayName: "Display Package & Validation Config"
+
+      # ── Static code analysis ──────────────────────────────────────────────────
+      - script: |
+          sf plugins install @salesforce/plugin-code-analyzer@latest
+        displayName: "Install Salesforce Code Analyzer Plugin"
+
+      - script: |
+          sf code-analyzer run \
+            --target "$(Build.SourcesDirectory)/force-app" \
+            --output-file "$(Build.SourcesDirectory)/scanner-results.json" \
+            --output-file "$(Build.SourcesDirectory)/scanner-results.html" || true
+        displayName: "Run Salesforce Code Analyzer (Full Scan)"
+
+      - script: |
+          if [[ ! -f "$(Build.SourcesDirectory)/scanner-results.json" ]]; then
+            echo "No scanner results found - skipping"
+            exit 0
+          fi
+          IST_TIME=$(TZ='Asia/Kolkata' date +'%d-%m-%Y %H:%M:%S IST')
+          JSON="$(Build.SourcesDirectory)/scanner-results.json"
+
+          printf '%s\n' '(if type=="array" then .[] else .violations[]? end) | . as $v | ($v.severity | numbers) as $s | (($v.locations[0].file // $v.fileName // $v.file // "unknown") | split("/") | last) as $f | ($v.locations[0].startLine // $v.line // "?") as $l | select($s <= 3) | "[SEV-"+($s|tostring)+"] "+$f+":"+($l|tostring)+" - "+($v.rule // $v.ruleName // "")+" | "+($v.message|gsub("\n";" ")|gsub("\r";" "))' > /tmp/jq_fail_log.jq
+          printf '%s\n' '(if type=="array" then .[] else .violations[]? end) | . as $v | ($v.severity | numbers) as $s | (($v.locations[0].file // $v.fileName // $v.file // "unknown") | split("/") | last) as $f | ($v.locations[0].startLine // $v.line // "?") as $l | select($s > 3) | "[SEV-"+($s|tostring)+"] "+$f+":"+($l|tostring)+" - "+($v.rule // $v.ruleName // "")+" | "+($v.message|gsub("\n";" ")|gsub("\r";" "))' > /tmp/jq_warn_log.jq
+          printf '%s\n' '(if type=="array" then .[] else .violations[]? end) | . as $v | ($v.severity | numbers) as $s | (($v.locations[0].file // $v.fileName // $v.file // "unknown") | split("/") | last) as $f | ($v.locations[0].startLine // $v.line // "?") as $l | select($s <= 3) | "| "+$f+" | "+($s|tostring)+" | "+($l|tostring)+" | "+($v.rule // $v.ruleName // "")+" | "+($v.message|gsub("\n";" ")|gsub("\r";" "))+" |"' > /tmp/jq_fail_table.jq
+          printf '%s\n' '(if type=="array" then .[] else .violations[]? end) | . as $v | ($v.severity | numbers) as $s | (($v.locations[0].file // $v.fileName // $v.file // "unknown") | split("/") | last) as $f | ($v.locations[0].startLine // $v.line // "?") as $l | select($s > 3) | "| "+$f+" | "+($s|tostring)+" | "+($l|tostring)+" | "+($v.rule // $v.ruleName // "")+" | "+($v.message|gsub("\n";" ")|gsub("\r";" "))+" |"' > /tmp/jq_warn_table.jq
+
+          SEV1=$(jq '[((if type=="array" then .[] else .violations[]? end) | .severity | numbers) | select(. == 1)] | length' "$JSON" 2>/dev/null || echo 0)
+          SEV2=$(jq '[((if type=="array" then .[] else .violations[]? end) | .severity | numbers) | select(. == 2)] | length' "$JSON" 2>/dev/null || echo 0)
+          SEV3=$(jq '[((if type=="array" then .[] else .violations[]? end) | .severity | numbers) | select(. == 3)] | length' "$JSON" 2>/dev/null || echo 0)
+          LOW_INFO=$(jq '[((if type=="array" then .[] else .violations[]? end) | .severity | numbers) | select(. > 3)] | length' "$JSON" 2>/dev/null || echo 0)
+
+          echo "===== Code Analyzer Results (${IST_TIME}) ====="
+          echo "Severity 1 (Critical) : $SEV1 violations (threshold: 0)"
+          echo "Severity 2 (High)     : $SEV2 violations (threshold: 5)"
+          echo "Severity 3 (Moderate) : $SEV3 violations (threshold: 10)"
+          echo "Severity 4-5 (Low/Info): $LOW_INFO violations (WARN only)"
+          echo ""
+          echo "===== Severity 1-3 Violations (FAIL) ====="
+          jq -rf /tmp/jq_fail_log.jq "$JSON" 2>/dev/null || true
+          echo ""
+          echo "===== Severity 4-5 Violations (WARN) ====="
+          jq -rf /tmp/jq_warn_log.jq "$JSON" 2>/dev/null || true
+
+          SUMMARY="$(Build.SourcesDirectory)/scanner-summary.md"
+          [[ "$SEV1" -gt 0  ]] && S1="FAIL" || S1="OK"
+          [[ "$SEV2" -gt 5  ]] && S2="FAIL" || S2="OK"
+          [[ "$SEV3" -gt 10 ]] && S3="FAIL" || S3="OK"
+          FAIL_COUNT=$(( SEV1 + SEV2 + SEV3 ))
+          {
+            echo "## Salesforce Code Analyzer Results"
+            echo ""
+            echo "**Run Time:** ${IST_TIME}"
+            echo ""
+            echo "| Severity | Count | Threshold | Status |"
+            echo "|---|---|---|---|"
+            echo "| Severity 1 - Critical | $SEV1 | 0 | $S1 |"
+            echo "| Severity 2 - High | $SEV2 | 5 | $S2 |"
+            echo "| Severity 3 - Moderate | $SEV3 | 10 | $S3 |"
+            echo "| Severity 4-5 - Low/Info | $LOW_INFO | WARN only | OK |"
+            echo ""
+            echo "### Severity 1-3 Violations"
+            if [[ "$FAIL_COUNT" -gt 0 ]]; then
+              echo "| Class | Severity | Line | Rule | Message |"
+              echo "|---|---|---|---|---|"
+              jq -rf /tmp/jq_fail_table.jq "$JSON" 2>/dev/null
+            else
+              echo "_No violations found._"
+            fi
+            echo ""
+            echo "### Severity 4-5 Violations (WARN)"
+            if [[ "$LOW_INFO" -gt 0 ]]; then
+              echo "| Class | Severity | Line | Rule | Message |"
+              echo "|---|---|---|---|---|"
+              jq -rf /tmp/jq_warn_table.jq "$JSON" 2>/dev/null
+            else
+              echo "_No violations found._"
+            fi
+          } > "$SUMMARY"
+          echo "##vso[task.uploadsummary]$SUMMARY"
+
+          HTML="$(Build.SourcesDirectory)/scanner-results.html"
+          if [[ -f "$HTML" ]]; then
+            sed -i "s|<body>|<body><p style='font-family:sans-serif;padding:8px;background:#f0f0f0'><strong>Scan Time (IST):</strong> ${IST_TIME}</p>|" "$HTML" || true
+          fi
+
+          FAILED=0
+          [[ "$SEV1" -gt 0  ]] && { echo "FAIL: Severity 1 count $SEV1 exceeds threshold of 0";  FAILED=1; }
+          [[ "$SEV2" -gt 5  ]] && { echo "FAIL: Severity 2 count $SEV2 exceeds threshold of 5";  FAILED=1; }
+          [[ "$SEV3" -gt 10 ]] && { echo "FAIL: Severity 3 count $SEV3 exceeds threshold of 10"; FAILED=1; }
+          if [[ "$FAILED" -eq 1 ]]; then
+            echo "PIPELINE FAILED: Violation count exceeded threshold. Fix before validating."
+            exit 1
+          fi
+          echo "Code analysis passed - all violation counts within thresholds."
+        displayName: "Enforce Severity Thresholds (Fail on 1-3, Warn on 4-5)"
+
+      - script: |
+          IST_TS=$(TZ='Asia/Kolkata' date +'%d%m%Y_%H%M%S')
+          echo "##vso[task.setvariable variable=SCAN_TS]$IST_TS"
+        displayName: "Set Artifact Timestamp"
+
+      - task: PublishPipelineArtifact@1
+        displayName: "Publish Code Analyzer Results"
+        condition: always()
+        inputs:
+          targetPath: "$(Build.SourcesDirectory)/scanner-results.html"
+          artifact: "code-analyzer-results_$(SCAN_TS)"
+
+      # ── Strip standard object sub-type members to stay under 10k zip limit ───
+      - script: |
+          cat << 'PYEOF' > /tmp/strip_std_obj.py
+          import re, sys
+          from xml.etree import ElementTree as ET
+
+          pkg = sys.argv[1]
+          NS = "http://soap.sforce.com/2006/04/metadata"
+          ET.register_namespace("", NS)
+          tree = ET.parse(pkg)
+          root = tree.getroot()
+
+          # Sub-types that live under objects/<ObjName>/ and bloat the zip
+          STD_OBJ_SUB_TYPES = {
+              "CustomField", "ListView", "RecordType", "CompactLayout",
+              "FieldSet", "BusinessProcess", "WebLink", "SharingReason",
+              "Index", "ValidationRule"
+          }
+          CUSTOM_SUFFIX = re.compile(r'(__c|__mdt|__e|__b|__x)\.', re.I)
+
+          for types_el in root.findall(f"{{{NS}}}types"):
+              name_el = types_el.find(f"{{{NS}}}name")
+              if name_el is None or name_el.text not in STD_OBJ_SUB_TYPES:
+                  continue
+              # Remove members where ObjName is standard (no custom suffix)
+              for m in types_el.findall(f"{{{NS}}}members"):
+                  if not CUSTOM_SUFFIX.match(m.text or ""):
+                      types_el.remove(m)
+              # Remove the entire <types> block if no members remain
+              if not types_el.findall(f"{{{NS}}}members"):
+                  root.remove(types_el)
+
+          # Also remove CustomObjectTranslation entirely (objectTranslations/)
+          for types_el in root.findall(f"{{{NS}}}types"):
+              name_el = types_el.find(f"{{{NS}}}name")
+              if name_el is not None and name_el.text == "CustomObjectTranslation":
+                  root.remove(types_el)
+
+          ET.indent(tree, space="    ")
+          with open(pkg, "wb") as fh:
+              tree.write(fh, encoding="utf-8", xml_declaration=True)
+          print(f"Stripped package written to {pkg}")
+          PYEOF
+
+          python3 /tmp/strip_std_obj.py "$(PACKAGE_PATH)"
+          echo "Stripped package.xml contents:"
+          cat "$(PACKAGE_PATH)"
+        displayName: "Strip Standard Object Sub-Types from package.xml"
+
+      # ── Validate consolidated package against target org (dry-run) ────────────
+      - script: |
+          set +e
+          RESULTS_DIR="$(Build.SourcesDirectory)/test-results"
+          mkdir -p "$RESULTS_DIR"
+          read -ra tests_array <<< "$(TEST_CLASSES)"
+          CMD=(sf project deploy start \
+            --dry-run \
+            --manifest "$(PACKAGE_PATH)" \
+            --target-org "$(SF_USERNAME)" \
+            --test-level "$(TEST_LEVEL)" \
+            --wait 120 \
+            --ignore-warnings \
+            --verbose)
+          if [[ "$(TEST_LEVEL)" != "NoTestRun" ]]; then
+            CMD+=(--coverage-formatters json --results-dir "$RESULTS_DIR")
+          fi
+          if [[ "$(TEST_LEVEL)" == "RunSpecifiedTests" ]]; then
+            CMD+=(--tests)
+            for test in "${tests_array[@]}"; do CMD+=("$test"); done
+          fi
+          echo "Executing: ${CMD[@]}"
+          "${CMD[@]}" | tee deploy-result.txt
+          VALIDATION_EXIT_CODE=${PIPESTATUS[0]}
+          set -e
+          if [[ "$VALIDATION_EXIT_CODE" != "0" ]]; then
+            echo "VALIDATION FAILED"
+            grep -i "error\|failed" deploy-result.txt | head -30 || true
+            exit 1
+          fi
+          echo "VALIDATION PASSED"
+        displayName: "Validate Consolidated Package against Target Org"
+
+      # ── Per-class 85% coverage check ─────────────────────────────────────────
+      - script: |
+          APEX_CLASSES=""
+          if [[ -f "$(MC_PATH)" && -s "$(MC_PATH)" ]]; then
+            APEX_CLASSES=$(paste -sd ',' "$(MC_PATH)")
+          fi
+          if [[ -z "$APEX_CLASSES" ]]; then
+            echo "No main classes - skipping coverage check"
+            exit 0
+          fi
+          echo "Checking coverage for: $APEX_CLASSES"
+          python3 "$(Build.SourcesDirectory)/scripts/check_coverage.py" \
+            --mode local \
+            --results-dir "$(Build.SourcesDirectory)/test-results" \
+            --classes "$APEX_CLASSES"
+        displayName: "Check 85% Per-Class Apex Code Coverage"
+        condition: and(succeeded(), ne(variables['TEST_LEVEL'], 'NoTestRun'))
+
+      - script: echo "JWT key cleanup handled automatically by Azure DevOps secure file agent"
+        displayName: "JWT Key Cleanup"
+        condition: always()
