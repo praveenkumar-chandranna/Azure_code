@@ -11,8 +11,22 @@ schedules:
 
 trigger: none
 
+# -----------------------------------------------------------------------------
+# All secrets (consumer keys, usernames, per-org domain/instance URLs) live in
+# this variable group. Nothing secret is ever referenced with $(VarName) macro
+# syntax inside a script/bash step body -- Azure DevOps does NOT expand secret
+# variables via macro substitution in script content, it silently leaves the
+# literal "$(VarName)" text in place. Instead every secret is mapped into the
+# step's `env:` block, which Azure DevOps DOES resolve for secret variables,
+# and the script reads it as a normal shell environment variable ($VAR_NAME).
+# -----------------------------------------------------------------------------
 variables:
   - group: RCPL-Salesforce-Secrets
+    # Expected secrets inside this group (per-org, since each org has its own
+    # domain/instance URL):
+    #   SALESFORCE_CONSUMER_KEY_QA     SALESFORCE_CONSUMER_KEY_UAT
+    #   SFDX_AUTH_QA_USERNAME          SFDX_AUTH_UAT_USERNAME
+    #   SALESFORCE_LOGIN_URL_QA                 SALESFORCE_LOGIN_URL_UAT   <- different domains per org
   - name: NODE_OPTIONS
     value: '--max-old-space-size=6144'
 
@@ -86,17 +100,21 @@ jobs:
 
       - script: |
           sf org login jwt \
-            --client-id "$(SALESFORCE_CONSUMER_KEY_QA)" \
+            --client-id "$CONSUMER_KEY" \
             --jwt-key-file "$(jwtKey.secureFilePath)" \
-            --username "$(SFDX_AUTH_QA_USERNAME)" \
-            --instance-url "$(SANDBOX_URL)" \
+            --username "$SFDX_USERNAME" \
+            --instance-url "$INSTANCE_URL" \
             --set-default
         displayName: "Authenticate to QA Org"
+        env:
+          CONSUMER_KEY: $(SALESFORCE_CONSUMER_KEY_QA)
+          SFDX_USERNAME: $(SFDX_AUTH_QA_USERNAME)
+          INSTANCE_URL: $(SALESFORCE_LOGIN_URL_QA)
 
       - script: |
           sf data query \
             --query "SELECT Name, Body FROM ApexClass ORDER BY Name" \
-            --target-org "$(SFDX_AUTH_QA_USERNAME)" \
+            --target-org "$SFDX_USERNAME" \
             --use-tooling-api \
             --json > /tmp/qa_test_classes.json
           if jq -e '.result.records' /tmp/qa_test_classes.json > /dev/null 2>&1; then
@@ -109,6 +127,8 @@ jobs:
             cat /tmp/qa_test_classes.json
           fi
         displayName: "Refresh TestClass.txt from QA Org"
+        env:
+          SFDX_USERNAME: $(SFDX_AUTH_QA_USERNAME)
 
       - bash: |
           set +e
@@ -124,7 +144,7 @@ jobs:
           # is fetched once, after completion, via `sf apex get test --code-coverage` below.
           sf apex run test \
             --test-level RunLocalTests \
-            --target-org "$(SFDX_AUTH_QA_USERNAME)" \
+            --target-org "$SFDX_USERNAME" \
             --result-format json \
             --output-dir "$RESULTS_DIR" \
             --wait 120 > "$INITIAL_JSON"
@@ -137,7 +157,7 @@ jobs:
               echo "##vso[task.setvariable variable=TEST_RUN_ID_QA]$TEST_RUN_ID"
               sf apex get test \
                 --test-run-id "$TEST_RUN_ID" \
-                --target-org "$(SFDX_AUTH_QA_USERNAME)" \
+                --target-org "$SFDX_USERNAME" \
                 --result-format json \
                 --code-coverage > "$FINAL_JSON"
               GET_EXIT=$?
@@ -154,6 +174,8 @@ jobs:
           # Intentionally continue so reports/artifacts are generated even when tests fail.
           exit 0
         displayName: "Run QA Tests and Capture Failures"
+        env:
+          SFDX_USERNAME: $(SFDX_AUTH_QA_USERNAME)
 
       - script: |
           IST_TIME=$(TZ='Asia/Kolkata' date +'%d-%m-%Y %H:%M:%S IST')
@@ -166,7 +188,7 @@ jobs:
       - bash: |
           set +e
           python3 "$(Build.SourcesDirectory)/scripts/org_coverage_report.py" \
-            --username "$(SFDX_AUTH_QA_USERNAME)" \
+            --username "$SFDX_USERNAME" \
             --env "QA" \
             --timestamp "$(IST_TS_QA)" \
             --output-dir "$(Build.SourcesDirectory)" \
@@ -183,6 +205,7 @@ jobs:
         condition: always()
         env:
           REPORT_TIME: $(IST_TIME_QA)
+          SFDX_USERNAME: $(SFDX_AUTH_QA_USERNAME)
 
       - script: |
           MD="$(Build.SourcesDirectory)/coverage-report-qa.md"
@@ -288,17 +311,21 @@ jobs:
 
       - script: |
           sf org login jwt \
-            --client-id "$(SALESFORCE_CONSUMER_KEY_UAT)" \
+            --client-id "$CONSUMER_KEY" \
             --jwt-key-file "$(jwtKey.secureFilePath)" \
-            --username "$(SFDX_AUTH_UAT_USERNAME)" \
-            --instance-url "$(SANDBOX_URL)" \
+            --username "$SFDX_USERNAME" \
+            --instance-url "$INSTANCE_URL" \
             --set-default
         displayName: "Authenticate to UAT Org"
+        env:
+          CONSUMER_KEY: $(SALESFORCE_CONSUMER_KEY_UAT)
+          SFDX_USERNAME: $(SFDX_AUTH_UAT_USERNAME)
+          INSTANCE_URL: $(SALESFORCE_LOGIN_URL_UAT)
 
       - script: |
           sf data query \
             --query "SELECT Name, Body FROM ApexClass ORDER BY Name" \
-            --target-org "$(SFDX_AUTH_UAT_USERNAME)" \
+            --target-org "$SFDX_USERNAME" \
             --use-tooling-api \
             --json > /tmp/uat_test_classes.json
           if jq -e '.result.records' /tmp/uat_test_classes.json > /dev/null 2>&1; then
@@ -311,6 +338,8 @@ jobs:
             cat /tmp/uat_test_classes.json
           fi
         displayName: "Refresh TestClass.txt from UAT Org"
+        env:
+          SFDX_USERNAME: $(SFDX_AUTH_UAT_USERNAME)
 
       - bash: |
           set +e
@@ -326,7 +355,7 @@ jobs:
           # is fetched once, after completion, via `sf apex get test --code-coverage` below.
           sf apex run test \
             --test-level RunLocalTests \
-            --target-org "$(SFDX_AUTH_UAT_USERNAME)" \
+            --target-org "$SFDX_USERNAME" \
             --result-format json \
             --output-dir "$RESULTS_DIR" \
             --wait 120 > "$INITIAL_JSON"
@@ -339,7 +368,7 @@ jobs:
               echo "##vso[task.setvariable variable=TEST_RUN_ID_UAT]$TEST_RUN_ID"
               sf apex get test \
                 --test-run-id "$TEST_RUN_ID" \
-                --target-org "$(SFDX_AUTH_UAT_USERNAME)" \
+                --target-org "$SFDX_USERNAME" \
                 --result-format json \
                 --code-coverage > "$FINAL_JSON"
               GET_EXIT=$?
@@ -356,6 +385,8 @@ jobs:
           # Intentionally continue so reports/artifacts are generated even when tests fail.
           exit 0
         displayName: "Run UAT Tests and Capture Failures"
+        env:
+          SFDX_USERNAME: $(SFDX_AUTH_UAT_USERNAME)
 
       - script: |
           IST_TIME=$(TZ='Asia/Kolkata' date +'%d-%m-%Y %H:%M:%S IST')
@@ -368,7 +399,7 @@ jobs:
       - bash: |
           set +e
           python3 "$(Build.SourcesDirectory)/scripts/org_coverage_report.py" \
-            --username "$(SFDX_AUTH_UAT_USERNAME)" \
+            --username "$SFDX_USERNAME" \
             --env "UAT" \
             --timestamp "$(IST_TS_UAT)" \
             --output-dir "$(Build.SourcesDirectory)" \
@@ -385,6 +416,7 @@ jobs:
         condition: always()
         env:
           REPORT_TIME: $(IST_TIME_UAT)
+          SFDX_USERNAME: $(SFDX_AUTH_UAT_USERNAME)
 
       - script: |
           MD="$(Build.SourcesDirectory)/coverage-report-uat.md"
