@@ -41,7 +41,7 @@ for t in sorted(missing.keys()):
     name_el.text = t
 
 ver_el = ET.SubElement(root, '{%s}version' % NS)
-ver_el.text = '67.0'
+ver_el.text = '68.0'
 
 tree = ET.ElementTree(root)
 ET.indent(tree, space='    ')

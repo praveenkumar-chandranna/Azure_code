@@ -1,0 +1,337 @@
+# Azure DevOps pipeline: Samruddhi SFA (React Native 0.81 + Salesforce Mobile SDK 13.2.1), Android.
+# Builds a release APK for one environment (dev | qa | uat) and publishes it as an artifact.
+# Original Validate and BuildAndroid functionality retained; CodeQualityScan (Salesforce Code Analyzer) added between stages.
+
+# Runs automatically on every push (including merged PRs) to main-dev.
+# CI runs use the parameter defaults below (qa, arm64-v8a, no Firebase); use "Run pipeline" for other choices.
+trigger:
+  batch: true                  # while a build is running, later pushes are combined into one next run
+  branches:
+    include:
+      - main-dev
+  paths:
+    exclude:                   # pushes that only touch these do not trigger a build
+      - '**/*.md'
+      - design-system/*
+      - .kiro/*
+      - .agents/*
+
+pr: none
+
+parameters:
+  - name: environment
+    displayName: Environment (flavor) to build
+    type: string
+    default: qa
+    values:
+      - dev
+      - qa
+      - uat
+  - name: useReleaseKeystore
+    displayName: Sign dev build with the release keystore (needs secure file + variables)
+    type: boolean
+    default: false
+  - name: includeGoogleServices
+    displayName: Inject google-services.json (FCM push)
+    type: boolean
+    default: false
+  - name: abis
+    displayName: CPU architectures (fewer = much faster native build)
+    type: string
+    default: arm64-v8a
+    values:
+      - arm64-v8a
+      - arm64-v8a,armeabi-v7a
+  - name: distributeToFirebase
+    displayName: Upload APK to Firebase App Distribution
+    type: boolean
+    default: false
+
+variables:
+  - group: sfa-build-secrets   # MAPS_API_KEY (secret) and, optionally, the RELEASE_* keystore values
+  - name: nodeVersion
+    value: '22.x'
+  - name: ndkVersion
+    value: '27.1.12297006'     # keep in step with android/build.gradle
+  - name: NPM_CONFIG_CACHE
+    value: $(Pipeline.Workspace)/.npm
+
+stages:
+  # Fast checks (~5-8 min, Node only). The Android build only starts if these pass.
+  - stage: Validate
+    displayName: Typecheck, lint and unit tests
+    jobs:
+      - job: Validate
+        displayName: Typecheck, lint and unit tests
+        pool:
+          vmImage: ubuntu-latest
+        timeoutInMinutes: 30
+        steps:
+          - checkout: self
+            fetchDepth: 1
+            clean: true
+
+          - task: NodeTool@0
+            displayName: Install Node.js
+            inputs:
+              versionSpec: $(nodeVersion)
+
+          # yarn.lock pins react-native-force as git+ssh://git@github.com/..., and the agent has no SSH key.
+          - bash: |
+              git config --global url."https://github.com/".insteadOf "ssh://git@github.com/"
+              git config --global --add url."https://github.com/".insteadOf "git@github.com:"
+              git config --global --add url."https://github.com/".insteadOf "git+ssh://git@github.com/"
+            displayName: Use HTTPS for GitHub dependencies
+
+          # JS dependencies only; the Salesforce Android SDK is not needed to typecheck, lint or test.
+          - bash: yarn install --frozen-lockfile --network-timeout 600000
+            displayName: Install JS dependencies
+
+          # JUnit reporter for the Azure "Tests" tab. Installed outside the repo so package.json is unchanged.
+          - bash: npm install --prefix "$(Agent.TempDirectory)/ci-tools" --no-save --no-audit --no-fund jest-junit@16.0.0
+            displayName: Install test reporter
+
+          - bash: yarn typecheck
+            displayName: Typecheck
+
+          # Advisory until the existing lint errors are fixed: shows a warning, does not fail the run.
+          # Remove continueOnError to make lint a required check.
+          - bash: yarn lint --quiet
+            displayName: Lint (advisory)
+            continueOnError: true
+
+          - bash: |
+              yarn jest --ci --forceExit --testTimeout=30000 \
+                --reporters=default --reporters="$(Agent.TempDirectory)/ci-tools/node_modules/jest-junit" \
+                --coverage --coverageReporters=cobertura --coverageReporters=text-summary
+            displayName: Unit tests
+            env:
+              # Hosted agents run in UTC; the app's day/cut-off logic and its tests assume IST (as on dev machines).
+              TZ: Asia/Kolkata
+              JEST_JUNIT_OUTPUT_DIR: $(Common.TestResultsDirectory)
+              JEST_JUNIT_OUTPUT_NAME: junit.xml
+              JEST_JUNIT_CLASSNAME: '{classname}'
+              JEST_JUNIT_TITLE: '{title}'
+
+          - task: PublishTestResults@2
+            displayName: Publish test results
+            condition: succeededOrFailed()
+            inputs:
+              testResultsFormat: JUnit
+              testResultsFiles: $(Common.TestResultsDirectory)/junit.xml
+              testRunTitle: Unit tests
+              failTaskOnFailedTests: true
+
+          - task: PublishCodeCoverageResults@2
+            displayName: Publish code coverage
+            condition: succeededOrFailed()
+            inputs:
+              summaryFileLocation: coverage/cobertura-coverage.xml
+
+  # Salesforce Code Analyzer (security/duplication/whitespace rules) + TypeScript + project lint.
+  # Runs after Validate passes; BuildAndroid only starts if this quality gate (Sev 1 = 0, Sev 2 = 0) passes too.
+  - stage: CodeQualityScan
+    displayName: Code quality - requested rule groups
+    dependsOn: Validate
+    condition: succeeded()
+    jobs:
+      - job: RunCodeQuality
+        displayName: Salesforce Code Analyzer + TypeScript + project lint
+        pool:
+          vmImage: ubuntu-latest
+        timeoutInMinutes: 120
+        steps:
+          - template: templates/code-quality-steps.yml
+
+  - stage: BuildAndroid
+    displayName: Build Android
+    dependsOn: CodeQualityScan
+    condition: succeeded()
+    jobs:
+      - job: AndroidBuild
+        displayName: Android ${{ parameters.environment }} release
+        pool:
+          vmImage: ubuntu-latest
+        timeoutInMinutes: 90
+        steps:
+          - checkout: self
+            fetchDepth: 1
+            clean: true
+
+          - bash: |
+              sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/local/.ghcup \
+                /usr/share/swift /usr/local/share/powershell /usr/local/julia* /usr/share/miniconda \
+                /usr/local/lib/heroku /opt/microsoft /opt/az /usr/local/aws-cli /usr/local/share/chromium
+              # Unused preinstalled NDKs (we install/keep only the version in $(ndkVersion))
+              for d in "$ANDROID_HOME"/ndk/*; do
+                [ "$(basename "$d")" != "$(ndkVersion)" ] && sudo rm -rf "$d"
+              done
+              sudo docker system prune -af > /dev/null 2>&1 || true
+              df -h /
+            displayName: Free disk space
+
+          # The hosted agent has ~7 GB RAM; Gradle + Kotlin daemon + Metro + native compilers can exceed it
+          # and the agent gets killed ("job was abandoned"). Add swap on the large temp disk as a safety net.
+          - bash: |
+              sudo swapoff -a || true
+              sudo fallocate -l 8G /mnt/swapfile
+              sudo chmod 600 /mnt/swapfile
+              sudo mkswap /mnt/swapfile
+              sudo swapon /mnt/swapfile
+              free -h
+            displayName: Add swap
+
+          - task: NodeTool@0
+            displayName: Install Node.js
+            inputs:
+              versionSpec: $(nodeVersion)
+
+          - task: JavaToolInstaller@0
+            displayName: Use Java 17
+            inputs:
+              versionSpec: '17'
+              jdkArchitectureOption: x64
+              jdkSourceOption: PreInstalled
+
+          - task: Cache@2
+            displayName: Cache npm
+            inputs:
+              key: 'npm | "$(Agent.OS)" | package-lock.json | yarn.lock'
+              restoreKeys: |
+                npm | "$(Agent.OS)"
+              path: $(NPM_CONFIG_CACHE)
+
+          - task: Cache@2
+            displayName: Cache Gradle
+            inputs:
+              key: 'gradle | "$(Agent.OS)" | android/build.gradle | android/app/build.gradle | android/gradle/wrapper/gradle-wrapper.properties'
+              restoreKeys: |
+                gradle | "$(Agent.OS)"
+              path: $(Pipeline.Workspace)/.gradle/caches/modules-2
+
+          - bash: |
+              set -e
+              SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+              yes | "$SDKMANAGER" --licenses > /dev/null || true
+              "$SDKMANAGER" --install "platforms;android-36" "build-tools;35.0.0" "ndk;$(ndkVersion)" "cmake;3.22.1"
+            displayName: Install Android SDK, NDK and CMake
+
+          # Runs `npm install -f` (which triggers postinstall: node scripts/env.js --init),
+          # then clones SalesforceMobileSDK-Android v13.2.1 into mobile_sdk/ and applies the patches.
+          # yarn.lock pins react-native-force as git+ssh://git@github.com/..., and the agent has no SSH key.
+          # Rewrite SSH GitHub URLs to HTTPS (public repo, no auth needed).
+          - bash: |
+              git config --global url."https://github.com/".insteadOf "ssh://git@github.com/"
+              git config --global --add url."https://github.com/".insteadOf "git@github.com:"
+              git config --global --add url."https://github.com/".insteadOf "git+ssh://git@github.com/"
+              git config --global --get-regexp '^url\.'
+            displayName: Use HTTPS for GitHub dependencies
+
+          - bash: node installandroid.js
+            displayName: Install dependencies and Salesforce Mobile SDK
+
+          - bash: node scripts/env.js ${{ parameters.environment }}
+            displayName: Select environment (${{ parameters.environment }})
+
+          - ${{ if eq(parameters.includeGoogleServices, true) }}:
+              - task: DownloadSecureFile@1
+                name: googleServices
+                displayName: Download google-services.json
+                inputs:
+                  secureFile: google-services.json
+              - bash: cp "$(googleServices.secureFilePath)" android/app/google-services.json
+                displayName: Place google-services.json
+
+          - ${{ if and(eq(parameters.useReleaseKeystore, true), eq(parameters.environment, 'dev')) }}:
+              - task: DownloadSecureFile@1
+                name: releaseKeystore
+                displayName: Download release keystore
+                inputs:
+                  secureFile: release.keystore
+              - bash: |
+                  cp "$(releaseKeystore.secureFilePath)" android/app/release.keystore
+                  cat > android/keystore.properties <<EOF
+                  RELEASE_STORE_FILE=release.keystore
+                  RELEASE_STORE_PASSWORD=$RELEASE_STORE_PASSWORD
+                  RELEASE_KEY_ALIAS=$RELEASE_KEY_ALIAS
+                  RELEASE_KEY_PASSWORD=$RELEASE_KEY_PASSWORD
+                  EOF
+                displayName: Write keystore.properties
+                env:
+                  RELEASE_STORE_PASSWORD: $(RELEASE_STORE_PASSWORD)
+                  RELEASE_KEY_ALIAS: $(RELEASE_KEY_ALIAS)
+                  RELEASE_KEY_PASSWORD: $(RELEASE_KEY_PASSWORD)
+
+          # The React Native Gradle plugin bundles the JS (Hermes) as part of assemble<Flavor>Release,
+          # so no separate `react-native bundle` or codegen step is needed.
+          - bash: |
+              set -e
+              ENV="${{ parameters.environment }}"
+              TASK="assemble${ENV^}Release"
+              cd android
+              chmod +x gradlew
+              ./gradlew "$TASK" --stacktrace --no-daemon --no-parallel --max-workers=2 --build-cache \
+                -PreactNativeArchitectures=${{ parameters.abis }} \
+                -Dorg.gradle.jvmargs="-Xmx3072m -XX:MaxMetaspaceSize=1024m" \
+                -Pkotlin.daemon.jvm.options="-Xmx1536m"
+            displayName: Build ${{ parameters.environment }} release APK
+            env:
+              GRADLE_USER_HOME: $(Pipeline.Workspace)/.gradle
+              NODE_OPTIONS: --max-old-space-size=2048   # caps the Metro bundler's memory
+              ANDROID_NDK_HOME: $(ANDROID_HOME)/ndk/$(ndkVersion)
+              MAPS_API_KEY: $(MAPS_API_KEY)
+
+          - bash: |
+              set -e
+              ENV="${{ parameters.environment }}"
+              OUT="android/app/build/outputs/apk/$ENV/release"
+              VER=$(node -p "require('./config/version.json').version")
+              BUILD=$(node -p "require('./config/version.json').build")
+              mkdir -p "$(Build.ArtifactStagingDirectory)/apk"
+              cp "$OUT"/*.apk "$(Build.ArtifactStagingDirectory)/apk/SFA-$ENV-v$VER-b$BUILD-$(Build.BuildId).apk"
+              ls -lh "$(Build.ArtifactStagingDirectory)/apk"
+            displayName: Rename APK
+
+          # Publish first, so the APK is always available even if Firebase distribution fails.
+          - task: PublishBuildArtifacts@1
+            displayName: Publish APK
+            inputs:
+              pathToPublish: $(Build.ArtifactStagingDirectory)/apk
+              artifactName: android-${{ parameters.environment }}-apk
+
+          # Optional and non-fatal: any failure here shows "succeeded with issues", never a failed build.
+          # Needs in sfa-build-secrets: FIREBASE_APP_ID, FIREBASE_TESTER_GROUPS (comma-separated group aliases)
+          # Needs secure file: firebase-service-account.json
+          - ${{ if eq(parameters.distributeToFirebase, true) }}:
+              - task: DownloadSecureFile@1
+                name: firebaseSa
+                displayName: Download Firebase service account
+                continueOnError: true
+                inputs:
+                  secureFile: firebase-service-account.json
+              - bash: |
+                  APK=$(ls "$(Build.ArtifactStagingDirectory)"/apk/*.apk | head -1)
+                  if [ -z "$(firebaseSa.secureFilePath)" ] || [ -z "$FIREBASE_APP_ID" ] || [ -z "$FIREBASE_TESTER_GROUPS" ]; then
+                    echo "##vso[task.logissue type=warning]Firebase not configured (service account / FIREBASE_APP_ID / FIREBASE_TESTER_GROUPS). Skipping."
+                    exit 0
+                  fi
+                  export GOOGLE_APPLICATION_CREDENTIALS="$(firebaseSa.secureFilePath)"
+                  npx -y firebase-tools@13.35.1 appdistribution:distribute "$APK" \
+                    --app "$FIREBASE_APP_ID" \
+                    --groups "$FIREBASE_TESTER_GROUPS" \
+                    --release-notes "${{ parameters.environment }} build $(Build.BuildNumber) from $(Build.SourceBranchName) ($(Build.SourceVersion))" \
+                    || echo "##vso[task.logissue type=warning]Firebase distribution failed; APK is still in the pipeline artifacts."
+                displayName: Distribute to Firebase App Distribution
+                continueOnError: true
+                env:
+                  FIREBASE_APP_ID: $(FIREBASE_APP_ID)
+                  FIREBASE_TESTER_GROUPS: $(FIREBASE_TESTER_GROUPS)
+
+
+          # Free disk before the post-job cache save runs (the hosted agent disk is tight).
+          - bash: |
+              rm -rf android/app/build android/app/.cxx android/build node_modules mobile_sdk "$(Build.ArtifactStagingDirectory)"
+              rm -rf "$(Pipeline.Workspace)/.gradle/caches/build-cache-1" "$(Pipeline.Workspace)/.gradle/daemon" "$(Pipeline.Workspace)/.gradle/native"
+              df -h /
+            displayName: Clean up build outputs
+            condition: always()

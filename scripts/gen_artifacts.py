@@ -7,14 +7,14 @@ Reads /tmp/changed_files.txt and generates:
 Required env vars:
   BUILD_SOURCES   - $(Build.SourcesDirectory)
   FEATURE_BRANCH  - e.g. feature/dev_01_01_2025
-  API_VERSION     - e.g. 67.0
+  API_VERSION     - e.g. 68.0
 """
 import os, sys, re
 from xml.etree import ElementTree as ET
 
 build_sources = os.environ["BUILD_SOURCES"]
 branch        = os.environ["FEATURE_BRANCH"].replace("/", "_")
-api_version   = os.environ.get("API_VERSION", "67.0")
+api_version   = os.environ.get("API_VERSION", "68.0")
 
 with open("/tmp/changed_files.txt") as f:
     changed_files = [l.strip() for l in f if l.strip() and not l.startswith("#")]
@@ -464,12 +464,31 @@ for f in changed_files:
         continue
 
     # staticresources
+    # FIX: Salesforce DX source format keeps the ORIGINAL extension for non-zip
+    # static resource content files (.css, .js, .json, .txt, .zip, .resource, etc.)
+    # The old regex only matched filenames literally ending in ".resource" or
+    # ".resource-meta.xml", so companion content files like "dmsDatePickerDown.css"
+    # were silently skipped and never made it into package.xml.
+    # Also fixed: bundled/zip-based static resources that expand into a subfolder
+    # (len(parts) > 2) were previously skipped entirely instead of being captured
+    # by their top-level bundle/folder name.
     if folder == "staticresources":
         if len(parts) > 2:
+            # Zip/bundle-based static resource expanded into a folder in source
+            # format -> the member is the bundle folder name itself.
+            add("StaticResource", parts[1])
             continue
-        if not re.search(r'(\.resource-meta\.xml|\.resource)$', filename):
-            continue
-        add("StaticResource", strip_suffix(filename))
+        if filename.endswith(".resource-meta.xml"):
+            member = filename[: -len(".resource-meta.xml")]
+        elif filename.endswith("-meta.xml"):
+            # Defensive: any other *-meta.xml sidecar, strip generically.
+            member = filename[: -len("-meta.xml")]
+        else:
+            # Content file - can have ANY extension (.css, .js, .resource, .zip, ...).
+            # The static resource member name is simply the filename without its
+            # extension (text before the first dot).
+            member = filename.split(".")[0]
+        add("StaticResource", member)
         continue
 
     # contentassets

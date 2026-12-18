@@ -8077,7 +8077,7 @@
 <members>SCH_Promotion_Search.R6400</members>
 <members>SCH_Promotion_Search.R6500</members>
 <members>SCH_Promotion_Search.R6600</members>
-<members>SCH_Promotion_Search.R6700</members>
+<members>SCH_Promotion_Search.R6800</members>
 <members>SCH_Promotion_Search.R6800</members>
 <members>SCH_Promotion_Search.R6900</members>
 <members>SCH_Promotion_Search.R7000</members>
@@ -16146,5 +16146,5 @@
 <members>Scheme__c</members>
 <name>Workflow</name>
 </types>
-<version>67.0</version>
+<version>68.0</version>
 </Package>

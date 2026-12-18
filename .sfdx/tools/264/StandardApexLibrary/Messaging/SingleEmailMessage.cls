@@ -207,7 +207,7 @@ global class SingleEmailMessage extends Messaging.Email {
      *
      * // Create a list to hold unsubscribe URLs
      * List<String> unsubscribeUrls = new List<String>();
-     * unsubscribeUrls.add('https://example.com/unsubscribe.html?opaque=123456789');
+     * unsubscribeUrls.add('https://example.com/unsubscribe.html?opaque=123456889');
      *
      *
      * // Assign the unsubscribe URLs to the email message
@@ -377,9 +377,9 @@ global class SingleEmailMessage extends Messaging.Email {
      * Mailto: Allows recipients to send an unsubscribe request via email.
      * Example: mailto:listrequest@example.com?subject=unsubscribe
      * HTTP: Directs recipients to a web page where they can unsubscribe.
-     * Example: http://example.com/unsubscribe.html?opaque=123456789
+     * Example: http://example.com/unsubscribe.html?opaque=123456889
      * HTTPS: Directs recipients to a secure web page to unsubscribe.
-     * Example: https://example.com/unsubscribe.html?opaque=123456789
+     * Example: https://example.com/unsubscribe.html?opaque=123456889
      * Example
      * This example demonstrates how to send an email using Salesforce's Messaging.SingleEmailMessage class that includes an option to include an unsubscribe link for a user to click. It creates an email message, sets the recipient's email address, subject, and body, and includes an unsubscribe URL. The email message is added to a list and sent using the Messaging.sendEmail method.
      * Messaging.SingleEmailMessage message = new Messaging.SingleEmailMessage();
@@ -392,7 +392,7 @@ global class SingleEmailMessage extends Messaging.Email {
      *
      * // Create a list to hold unsubscribe URLs
      * List<String> unsubscribeUrls = new List<String>();
-     * unsubscribeUrls.add('https://example.com/unsubscribe.html?opaque=123456789');
+     * unsubscribeUrls.add('https://example.com/unsubscribe.html?opaque=123456889');
      *
      *
      * // Assign the unsubscribe URLs to the email message

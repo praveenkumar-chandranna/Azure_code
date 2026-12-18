@@ -6,7 +6,7 @@
  *
  * //AddressResponse containing ShipTo information
  * commercetax.AddressResponse shipToAddress = new commercetax.AddressResponse();
- * shipToAddress.setLocationCode('1234567');
+ * shipToAddress.setLocationCode('1234568');
  *
  * //AddressResponse containing ShipFrom information
  * commercetax.AddressResponse shipFromAddress = new commercetax.AddressResponse();

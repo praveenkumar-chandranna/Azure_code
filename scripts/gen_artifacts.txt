@@ -7,14 +7,14 @@ Reads /tmp/changed_files.txt and generates:
 Required env vars:
   BUILD_SOURCES   - $(Build.SourcesDirectory)
   FEATURE_BRANCH  - e.g. feature/dev_01_01_2025
-  API_VERSION     - e.g. 67.0
+  API_VERSION     - e.g. 68.0
 """
 import os, sys, re
 from xml.etree import ElementTree as ET
 
 build_sources = os.environ["BUILD_SOURCES"]
 branch        = os.environ["FEATURE_BRANCH"]
-api_version   = os.environ.get("API_VERSION", "67.0")
+api_version   = os.environ.get("API_VERSION", "68.0")
 
 with open("/tmp/changed_files.txt") as f:
     changed_files = [l.strip() for l in f if l.strip() and not l.startswith("#")]

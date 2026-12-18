@@ -240,7 +240,7 @@ jobs:
         env:
           FEATURE_BRANCH: $(SOURCE_BRANCH)
           BUILD_SOURCES:  $(Build.SourcesDirectory)
-          API_VERSION:    "67.0"
+          API_VERSION:    "68.0"
           DIFF_FROM:      $(DIFF_FROM)
           DIFF_TO:        $(DIFF_TO)
 
